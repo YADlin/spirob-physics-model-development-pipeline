@@ -1,0 +1,12 @@
+== Stage A: batched friction vs the CPU model, same inputs ==
+  float64 on cpu: largest joint-force difference 3.414e-11 N m (1.41e-10 of the peak force 2.423e-01)  PASS
+  float32 on cpu: largest joint-force difference 1.305e-05 N m (5.39e-05 of the peak force 2.423e-01)  PASS
+== Stage B: many worlds in MJWarp, friction on and off ==
+  worlds 8, 1.0 s each, actuator motor, fmax 15.0 N, mu 0.28, max tension None
+  NaN worlds        : friction off 0, on 0
+  peak joint speed  : off median 93.2 / max 155.2 rad/s,  on median 86.2 / max 101.9 rad/s
+  CPU vs MJWarp, friction on, first 0.2 s, largest joint-angle difference: 8.64e-04 rad
+  speed             : 1270 (off) and 1276 (on) world-steps per second
+  energy friction gave the robot (must be <= 0): max over worlds -1.08e-01 J, median -1.30e-01 J
+  PASS
+ALL CHECKS PASSED

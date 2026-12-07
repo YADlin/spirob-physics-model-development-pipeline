@@ -80,6 +80,21 @@ two cables co-contract (30 N against 29 N): the robot barely curls even without 
 and with friction the L3 cancellation removes the tip curl entirely. The body then swings
 as a whole, as if the tip were pulled sideways.
 
+## Validation against Wang & Freris (RoboSoft 2024)
+
+`studies/wang_freris_2024/` builds the paper's spiral robot as its lumped model, with force-controlled
+motors, and compares this dynamic model with the paper's quasi-static model (see its README).
+- **Geometry:** MuJoCo's cable route equals the paper's eqs. 2–4 to 1e-11 m.
+- **Single cable (tension, relax, tension, Fig. 4):** 0.74° mean joint error against the paper's
+  rule, with the same friction directions and turning point.
+- **Fig. 7 programme:** the spiral robot curls from the tip into a packed spiral, then uncurls from the
+  base keeping a tip spiral. The error falls steadily as the programme is slowed (1.1° at the paper's
+  speed, 0.23° 8× slower).
+- **Training checks:** friction removed energy in all random force episodes, and every episode came
+  to rest. This needs dt ≤ 0.5 ms with an inertia floor (armature 1e-6 kg m²) on the tiny tip units.
+
+![Fig. 7 replication](media/wf_fig7_replication.png)
+
 ## Where the bottlenecks are
 
 **Physics: co-contraction.** With two position servos, the bending torque is the
