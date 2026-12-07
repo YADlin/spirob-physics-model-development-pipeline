@@ -47,23 +47,31 @@ def make_model(xml, fmax, kp, kv, dt):
     return m
 
 
-def command(t, L0, stroke=0.06):
-    """Pull cable 0, release it while pulling cable 1, then pull both and let go."""
-    phases = [(0.0, (1, 0)), (1.5, (0, 1)), (3.0, (0, 0)), (4.0, (1, 1)), (5.5, (0, 0))]
+def command(t, L0, stroke=0.06, hold_antagonist=False):
+    """Pull cable 0 (paying cable 1 out), swap to cable 1, then release both.
+
+    A cable that is pulled in on one side is lengthened on the other side by the bending
+    body, so a real controller pays the opposite cable out. ``hold_antagonist=True`` keeps
+    the opposite cable at its rest length instead: the two servos then fight
+    (co-contraction), the robot barely curls even without friction, and with friction the
+    two cables' tension gradients cancel toward the tip.
+    """
+    out = 0.0 if hold_antagonist else 1.0
+    phases = [(0.0, (-1, out)), (2.0, (out, -1)), (4.0, (0, 0))]   # -1 pull in, 0 rest, +1 paid out
     target = np.zeros(2)
     for t0, tgt in phases:
         if t >= t0:
             target = np.array(tgt, float)
-    return L0 - stroke * target
+    return L0 + stroke * target
 
 
 class Motion:
     """Rate-limited command so the servo target moves like a 100 Hz policy would."""
-    def __init__(self, L0, rate=0.1):
-        self.L0, self.rate, self.cmd = L0.copy(), rate, L0.copy()
+    def __init__(self, L0, rate=0.1, hold_antagonist=False):
+        self.L0, self.rate, self.cmd, self.hold = L0.copy(), rate, L0.copy(), hold_antagonist
 
     def __call__(self, t, dt):
-        goal = command(t, self.L0)
+        goal = command(t, self.L0, hold_antagonist=self.hold)
         self.cmd = self.cmd + np.clip(goal - self.cmd, -self.rate * dt, self.rate * dt)
         return self.cmd
 
@@ -116,7 +124,7 @@ def run_viewer(args):
     d = mujoco.MjData(m)
     mujoco.mj_forward(m, d)
     cf = CableFriction(m, mu=args.mu, enabled=not args.start_off, max_tension=args.max_tension)
-    motion = Motion(d.ten_length.copy())
+    motion = Motion(d.ten_length.copy(), hold_antagonist=args.hold_antagonist)
     state = {"pause": False, "reset": False}
 
     def key(code):
@@ -150,7 +158,7 @@ def run_viewer(args):
             if not state["pause"]:
                 n = max(1, int(round(1 / 60 / m.opt.timestep)))
                 for _ in range(n):
-                    d.ctrl[:] = motion(d.time % 7.0, m.opt.timestep)
+                    d.ctrl[:] = motion(d.time % 6.0, m.opt.timestep)
                     cf.step(d)
                     vmax = max(vmax, float(np.abs(d.qvel).max()))
             with v.lock():
@@ -168,7 +176,7 @@ def run_record(args):
     d = mujoco.MjData(m)
     mujoco.mj_forward(m, d)
     cf = CableFriction(m, mu=args.mu, enabled=not args.start_off, max_tension=args.max_tension)
-    motion = Motion(d.ten_length.copy())
+    motion = Motion(d.ten_length.copy(), hold_antagonist=args.hold_antagonist)
     rend = mujoco.Renderer(m, height=480, width=480)
     cam = mujoco.MjvCamera()
     mujoco.mjv_defaultFreeCamera(m, cam)
@@ -178,7 +186,7 @@ def run_record(args):
     sub = int(round(1 / fps / m.opt.timestep))
     for _ in range(int(args.seconds * fps)):
         for _ in range(sub):
-            d.ctrl[:] = motion(d.time % 7.0, m.opt.timestep)
+            d.ctrl[:] = motion(d.time % 6.0, m.opt.timestep)
             cf.step(d)
             vmax = max(vmax, float(np.abs(d.qvel).max()))
         rend.update_scene(d, cam, scn_opt)
@@ -194,6 +202,8 @@ def main():
     ap.add_argument("--xml", default="build/spirob/spirob_physics_model.xml")
     ap.add_argument("--mu", type=float, default=0.3, help="friction coefficient (your own number, or from system identification)")
     ap.add_argument("--start-off", action="store_true", help="start with friction switched off")
+    ap.add_argument("--hold-antagonist", action="store_true",
+                    help="hold the opposite cable at its rest length instead of paying it out (co-contraction)")
     ap.add_argument("--fmax", type=float, default=30.0, help="cable force limit (N); keep it near the real limit")
     ap.add_argument("--max-tension", type=float, default=None, help="optional extra cap on the transmitted tension (N)")
     ap.add_argument("--kp", type=float, default=2500.0)
@@ -201,7 +211,7 @@ def main():
     ap.add_argument("--dt", type=float, default=None)
     ap.add_argument("--distance", type=float, default=0.7, help="camera distance (m)")
     ap.add_argument("--record", default=None, help="write a GIF here instead of opening a window")
-    ap.add_argument("--seconds", type=float, default=7.0, help="length of the recording")
+    ap.add_argument("--seconds", type=float, default=6.0, help="length of the recording")
     args = ap.parse_args()
     run_record(args) if args.record else run_viewer(args)
 

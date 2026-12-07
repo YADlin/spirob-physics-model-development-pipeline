@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -439,3 +440,26 @@ def test_torch_switch_cap_and_actuator_law(model):
         f_t = tcf(xs, act, torch.tensor(J[None], dtype=torch.float64))[0].numpy()
         np.testing.assert_allclose(f_t, f_np, rtol=1e-8, atol=1e-10)
         mujoco.mj_step2(m, d)
+
+
+def test_one_joint_matches_the_quasi_static_capstan():
+    """Simplest case: one joint, one cable. Pulling slowly must follow the quasi-static
+    pull branch k*theta = T0*exp(-mu*A(theta))*r(theta) (solved without dynamics), and
+    releasing must first stick, then follow the release branch (exp(+mu*A))."""
+    pytest.importorskip("scipy")
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "studies" / "cable_friction_validation" / "ladder.py"
+    spec = importlib.util.spec_from_file_location("friction_ladder", path)
+    L = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(L)
+    m, d = L.make(1, two_cables=False)
+    mujoco.mj_forward(m, d)
+    cf = CableFriction(m, tendons=("cable_0",), mu=0.3, slip_length=L.SLIP)
+    up = [(t,) for t in np.linspace(0.0, 2.0, 5)]
+    q_up = L.simulate(m, d, cf, up)[:, 0]
+    ref_up = [L.equilibrium(m, [t[0]], [-1], 0.3)[0] for t in up]
+    np.testing.assert_allclose(q_up, ref_up, atol=2e-3)
+    q_hold = L.simulate(m, d, cf, [(1.8,)])[0, 0]          # inside the stick band: barely moves
+    assert abs(q_hold - q_up[-1]) < 0.05 * abs(q_up[-1])
+    q_low = L.simulate(m, d, cf, [(1.4,), (1.0,)])[-1, 0]   # past the band: on the release branch
+    np.testing.assert_allclose(q_low, L.equilibrium(m, [1.0], [+1], 0.3)[0], atol=2e-3)

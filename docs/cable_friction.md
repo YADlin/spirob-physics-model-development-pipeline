@@ -1,117 +1,143 @@
 # Cable friction for SpiRob tendons (`spirob/cable_friction.py`)
 
-MuJoCo transmits a tendon force to every joint the tendon crosses as if the
-cable slid through its holes without friction. A printed SpiRob is different:
-the cable rubs on the edge of every hole, so the tension that reaches a distal
-unit depends on how much the cable is bent on the way and on which way it is
-sliding. Wang & Freris (RoboSoft 2024) use exactly this to make a two-cable SpiRob
-reach in many directions.
+MuJoCo transmits a tendon force to every joint the tendon crosses as if the cable slid
+through its holes without friction. On a printed SpiRob the cable rubs on the edge of every
+hole, so the tension that reaches a distal unit depends on how much the cable is bent on the
+way and on which way it is sliding. This module adds that friction, optionally, with a
+coefficient you choose or identify.
 
-## Model (stick-slip capstan, slip-driven)
+## How it works
 
-The routed cable is the chain of straight segments between the sites of the
-spatial tendon, ordered from the motor (base) to the tip, where it is anchored.
-At every hole the cable turns by an angle α_k (measured each step from the site
-positions). Coulomb friction on a curved contact bounds the tension ratio across it:
+![pipeline](media/friction_pipeline.png)
 
-    T_{k-1}·e^{-μα_k}  ≤  T_k  ≤  T_{k-1}·e^{+μα_k}
+Every physics step, `CableFriction.step(d)` does:
 
-**Which bound applies is set by the direction the cable slides through the hole.**
-The cable is inextensible and anchored at the tip, so that direction follows from the
-geometry: if D_k, the cable length beyond hole k, grows, cable passes through the hole
-toward the tip and the tip side is the tighter one; if D_k shrinks, the other way round.
-Each hole keeps a slip state z_k ∈ [−1, 1] that follows the actual slip, with a short
-pre-slip length δ (`slip_length`, default 1 mm):
+1. **`mj_step1`**: MuJoCo computes positions, the tendon Jacobian `ten_J` (moment arm of
+   each cable at each joint) and the actuator length and velocity.
+2. **Motor tension T0**: the force each cable actuator is about to apply, from its own law
+   (servo: `kp (ctrl - length) - kv velocity`, clipped to the force range).
+3. **Cable geometry**: the cable is the chain of straight segments between the tendon's sites
+   (base → tip, anchored at the tip). Every interior site is a hole. From the site positions:
+   the bend angle `alpha_k` at each hole, and `D_k`, the cable length beyond hole k.
+4. **Slip state**: the cable is inextensible and anchored at the tip, so the change of `D_k`
+   is exactly the cable that slid through hole k. Each hole keeps `z_k ∈ [−1, 1]`:
+   `z_k ← clip(z_k + ΔD_k / δ, −1, 1)`. −1 means sliding toward the motor, +1 toward the tip,
+   in between means stuck. δ (`slip_length`, default 1 mm) is the pre-slip length.
+5. **Tensions and torques**: capstan friction across each hole gives
+   `T_k = T_(k−1) · exp(μ α_k z_k)`, starting from T0. A segment between two units only
+   changes length when the hinge between them turns, so joint j gets `τ_j = −T_seg(j) · ten_J[j]`.
+6. **Correction and `mj_step2`**: MuJoCo's actuator already applies the ideal (uniform)
+   tension, so the module writes only the difference `τ_friction − τ_ideal` into
+   `qfrc_applied`, then MuJoCo finishes the step.
 
-    z_k ← clip(z_k + ΔD_k / δ, −1, 1)
-    T_0 = motor tension,   T_k = T_{k-1}·e^{μ α_k z_k}
+With μ = 0 every `T_k` equals T0 and the result is MuJoCo's own tendon, bit for bit.
+`TorchCableFriction` does steps 2–6 batched on the GPU for MJWarp / mjlab.
 
-| What happens | Result |
-| --- | --- |
-| the body is pulled into a curl | z → −1: T_k = T_0·e^{-μΣα}, tension falls toward the tip (capstan) |
-| nothing moves | z is kept: the hole sticks and the shape is held |
-| the body unwinds (motor released) | z → +1: the distal tension can stay above the motor tension |
-| μ = 0 | every segment carries T_0: identical to a MuJoCo tendon |
+## Validation, simplest case first
 
-The friction force always opposes the cable's slip, so friction only ever removes energy.
+`studies/cable_friction_validation/` builds the cases, simulates them, and compares them with
+the quasi-static equilibrium `k θ = Σ T_j(θ) r_j(θ)` solved by a root-finder with no
+time-stepping. The bend angles and moment arms in that equilibrium come from MuJoCo kinematics.
 
-Joint forces: a segment between sites on two adjacent units only depends on the
-hinge between them, and its length gradient equals the tendon's moment arm
-`ten_J` at that hinge, so `qfrc_j = -T_span(j) · ten_J[c, j]`.
+**L1: one joint, one cable.** Pull to 2.5 N, then release.
 
-Assumptions: one friction coefficient for every hole; no friction where the cable
-is straight (α = 0); the base guide is lumped into the motor tension; the cable is
-inextensible apart from the pre-slip length δ.
+![L1](media/friction_L1_hysteresis.png)
 
-### Correction (7 Dec 2026): the first version made the robot hunt
+Pulling follows the reference pull branch (`exp(−μα)`) and releasing follows the release
+branch (`exp(+μα)`) to 4 decimals. In between, the joint **sticks** while the tension drops.
+That is the hysteresis loop Coulomb friction should give. This case is a test
+(`test_one_joint_matches_the_quasi_static_capstan`).
 
-The first version chose the bound from whether the *motor* tension was rising or
-falling (T_k = clip(T_k_prev, bounds)). That is right while the motor drives the
-motion, the case it was checked on, but not when the body moves for other reasons:
-inertia, the other cable, or a position servo acting as a spring. Then it pushed in
-the wrong direction about half the time and fed energy into the robot. Under a
-constant command the robot never came to rest, and with a stiff servo the tip units
-snapped. The slip-driven rule above fixes this. Same settings as spirob-mjlab
-(dt 0.1 ms, Euler, 100 Hz control, servo kp 2500, kv 20, force limit 1000 N), 22.6 cm robot,
-8 s programme (pull cable 0, swap to cable 1, release, pull both, release, hold):
+**L2: 5-link chain, one cable. L3: the same chain with the other cable resisting.**
 
-| law | μ | peak joint speed | motion in the last 1 s | energy from friction |
-|---|---|---|---|---|
-| no friction | – | 21.2 rad/s | 0.001 rad/s | 0 |
-| first version | 0.3 | 451 rad/s | 5.1 rad/s (never settles) | **+239 J (injected)** |
-| slip-driven | 0.3 | 13.6 rad/s | 0.0003 rad/s (at rest) | −1.0 J (removed) |
-| slip-driven | 0.6 | 18.2 rad/s | 0.0003 rad/s (at rest) | −0.57 J (removed) |
+![L2 and L3](media/friction_L2_L3_chain.png)
 
-![tip motion, old and new law](media/cable_friction_old_vs_new.png)
+- **L2:** without friction every joint bends the same. With friction the base bends most,
+  because tension is lost at each hole on the way to the tip. Given the slip states the
+  simulation ends in, the static equilibrium matches it to 1e-4 rad. The simulation sits
+  0.02 rad off the full-slip curve because the chain relaxes slightly when the pull stops.
+  That relaxation partly un-develops the friction, which Coulomb friction allows.
+- **L3:** the pulled cable slides toward the motor, so its tension *falls* toward the tip.
+  The resisting cable is dragged out by the bending body, so its tension *rises* toward the
+  tip. Near the tip the two cancel, and the tip barely bends (0.013 rad at 2.5 N of
+  resistance, against 0.27 rad at the base).
 
-## Switch and coefficients
+**L4: the SpiRob.** Cable 0 pulled 6 cm with a position servo, the other cable paid out or held.
 
-Friction is optional. You turn it on and off, and the numbers are yours (set by hand,
-or fitted in system identification). The module assumes none.
+![L4](media/friction_L4_spirob.png)
+
+| opposite cable | μ | total bend | base / mid / tip third (rad) |
+|---|---|---|---|
+| paid out (slack) | 0 | 9.0 rad | 2.4 / 3.4 / 3.2 |
+| paid out (slack) | 0.1 | 8.0 rad | 2.8 / 3.0 / 2.3 |
+| paid out (slack) | 0.3 | 6.3 rad | 2.9 / 2.1 / 1.3 |
+| held at rest length | 0 | 2.5 rad | 0.3 / 0.8 / 1.4 |
+| held at rest length | 0.3 | 0.9 rad | 0.65 / 0.18 / 0.07 |
+
+With the opposite cable slack, the SpiRob curls into a full spiral, and friction moves part
+of the bending from the tip to the base. With the opposite cable **held** by its servo, the
+two cables co-contract (30 N against 29 N): the robot barely curls even without friction,
+and with friction the L3 cancellation removes the tip curl entirely. The body then swings
+as a whole, as if the tip were pulled sideways.
+
+## Where the bottlenecks are
+
+**Physics: co-contraction.** With two position servos, the bending torque is the
+*difference* of two large tensions. Friction changes each by a few percent in opposite
+directions toward the tip, so with co-contraction it decides the tip shape. This is real
+physics, but it makes the result very sensitive to μ and to whether the controller pays out
+the opposite cable. A policy trained in spirob-mjlab can co-contract freely (both cable
+lengths are actions), so with friction on it will meet this.
+
+**Model fidelity: sites stand in for holes.** The cable bends only at MuJoCo sites. A real
+hole has a length and a rounded edge, so the true bend angles are spread out. One μ is used
+for every hole, with no speed dependence.
+
+**Unknown parameters: μ and δ.** Both are to be identified on the hardware. μ comes from
+the motor-to-tip tension ratio while sliding. δ comes from the width of the hysteresis loop
+near the turning points (L1 is the experiment).
+
+**Numerical: δ against the time step.** Inside the pre-slip zone the friction acts like a
+stiff spring evaluated explicitly. δ = 1 mm was stable on the 22.6 cm robot up to dt 5 ms,
+0.5 mm up to 2 ms, and 0.2 mm up to 1 ms. Lighter robots are more sensitive. At
+spirob-mjlab's 0.1 ms there is a wide margin.
+
+**Speed.** On the CPU a step goes from 34 µs to 173 µs (5×), almost all of it Python and
+numpy call overhead (the actuator prediction, angle computation and per-cable loops). On the
+GPU the cost is the extra small torch operations in each of the 100 substeps per control
+step. This is the throughput bottleneck for training. Fusing steps 2–6 into one Warp kernel,
+or capturing them in a CUDA graph, would remove most of it. It has not been done yet.
+
+## History
+
+1. **First version (wrong):** it chose the friction direction from whether the motor tension
+   was rising or falling. When the body moved for other reasons (inertia, the other cable, a
+   servo acting as a spring), friction pushed the wrong way and added energy. At spirob-mjlab
+   settings it gave 451 rad/s peaks and +239 J from friction, and the robot never settled.
+   The slip-driven rule fixed this (−1.0 J, at rest).
+   ![old vs new](media/cable_friction_old_vs_new.png)
+2. **First viewer demo (misleading):** it held the opposite cable at its rest length, so the
+   two servos co-contracted. The robot swung instead of curling, even without friction. The
+   demo now pays the opposite cable out. `--hold-antagonist` shows the co-contracting case.
+
+## Switch and parameters
 
 ```python
 cf = CableFriction(m, mu=0.35, enabled=True)    # mu: one value, or one per cable
 cf.enabled = False                              # exactly MuJoCo's ideal cable
 cf.mu = [0.30, 0.42]                            # per-cable coefficients
 cf.slip_length = 1e-3                           # pre-slip length δ (m)
-cf.set(enabled=True, mu=0.25)
 cf = CableFriction.from_config(m, {"enabled": True, "mu": 0.35, "slip_length": 1e-3})
 ```
 
-* Disabled means stock MuJoCo: `step()` writes nothing, and the result is bit-identical
-  to a run without the module (tested).
-* μ = 0 gives a flat tension along the cable, which is also MuJoCo's ideal cable.
-* Switching on mid-run starts from the flat tension (no friction state), so there is no jump.
-* μ must be finite and ≥ 0; δ must be > 0. Anything else raises.
-* `max_tension` (optional, default off) caps the transmitted tension. With the slip-driven
-  law it is no longer needed for stability.
-
-### Two parameters to identify: μ and δ
-
-μ sets how much tension is lost per radian of wrap. δ is how much cable must slide through
-a hole before its friction is fully developed (micro-slip plus cable stretch between holes).
-Both are system-identification parameters: μ from the tension ratio across the body while
-sliding (load cell at the motor, known pose), δ from the width of the hysteresis loop near
-the turning points.
-
-δ is also numerical. Inside the pre-slip zone the friction acts like a stiff spring that is
-evaluated explicitly, so a very small δ at a large time step can chatter:
-
-| δ | stable on the 22.6 cm robot (μ up to 1) |
-|---|---|
-| 1 mm (default) | every time step tried, up to 5 ms |
-| 0.5 mm | up to 2 ms |
-| 0.2 mm | up to 1 ms |
-
-A lighter robot is more sensitive: the 4-link test chain at 2 ms needs more than 1 mm. At
-spirob-mjlab's 0.1 ms there is a wide margin. If a run chatters, raise δ or lower the step.
+- **Disabled:** gives stock MuJoCo, bit-identical (tested).
+- **Switching on mid-run:** starts from the uniform tension, so there is no jump.
+- **Validation:** invalid μ or δ raises an error.
+- **`max_tension`:** an optional cap on the transmitted tension, off by default and not needed for stability.
 
 ## Use
 
-MuJoCo, with cable actuators (spirob-mjlab's position servos, or the model's motors). Use `step()`:
-
 ```python
-from spirob.cable_friction import CableFriction
 cf = CableFriction(m, mu=0.3)
 for k in range(n):
     d.ctrl[:] = command
@@ -119,68 +145,57 @@ for k in range(n):
 cf.reset()                # at every episode reset
 ```
 
-`step()` splits the MuJoCo step in two so that the correction uses the actuator force of the
-current state. Applying a correction computed from the previous step's actuator force
-(`apply(d, correction=True)` after `mj_step`) is unstable with stiff servos at dt ≥ 1 ms.
+- **Force-controlled cables without actuators:** call `cf.apply(d, tension=[T0, T1])` before `mj_step`.
+- **Correction from the previous step's actuator force** (`apply(correction=True)` after `mj_step`):
+  unstable with stiff servos at dt ≥ 1 ms. Use `step()` instead.
 
-Force-controlled cables without actuators (the study set-up): `cf.apply(d, tension=[T0, T1])`
-before `mj_step`, which writes `d.qfrc_applied`.
-
-mjlab / MJWarp (GPU): MuJoCo C plugins cannot run there, so the model is array code.
-`TorchCableFriction` is the batched version (torch, any device), with the same law:
+**mjlab / MJWarp:**
 
 ```python
-tcf = TorchCableFriction(m_cpu, mu=0.3, slip_length=1e-3)   # once, from the CPU model
-sites = tcf.site_ids()                          # (C, S) gather indices
-# every physics substep, after mjw.step1 and before mjw.step2:
-tension = tcf.actuator_tension(ctrl, actuator_length, actuator_velocity)   # predicted cable pull
+tcf = TorchCableFriction(m_cpu, mu=0.3, slip_length=1e-3)
+sites = tcf.site_ids()
+# every substep, after mjw.step1 and before mjw.step2:
+tension = tcf.actuator_tension(ctrl, actuator_length, actuator_velocity)
 d.qfrc_applied[:, tcf.joint_dofs] = tcf(site_xpos[:, sites], tension, ten_J_joints, ideal_tension=tension)
-tcf.reset(env_ids)                              # on reset
+tcf.reset(env_ids)
 ```
 
-`ten_J` is dense in MuJoCo 3.x and stored as compressed rows in MuJoCo 4.x / MJWarp; the CPU
-helper `tendon_jacobian(m, d)` handles both and `tools/check_cable_friction_gpu.py` shows
+`ten_J` is dense in MuJoCo 3.x and stored as compressed rows in MuJoCo 4.x / MJWarp.
+`tendon_jacobian(m, d)` handles both on the CPU. `tools/check_cable_friction_gpu.py` shows
 the gather for MJWarp.
 
 ## Try it
 
 ```
 python examples/cable_friction_viewer.py --xml build/spirob/spirob_physics_model.xml
-```
-Opens the MuJoCo viewer. F toggles friction while the robot moves, M and N change μ, R
-restarts. The cable is coloured by the tension of each segment. `--record out.gif` renders
-offscreen instead.
-
-```
+python examples/cable_friction_viewer.py --xml build/spirob/spirob_physics_model.xml --hold-antagonist
 python tools/check_cable_friction_gpu.py --xml build/spirob/spirob_physics_model.xml --device cuda:0 --integrator euler --fmax 1000
+python studies/cable_friction_validation/ladder.py && python studies/cable_friction_validation/figures.py
 ```
-Stage A compares `TorchCableFriction` with the CPU model step by step (float64 and float32).
-Stage B (needs `mujoco_warp`) steps many worlds with friction on and off and reports NaNs,
-peak joint speed, the difference from the CPU model, and the energy friction gave the robot
-(must be ≤ 0). It exits non-zero on failure.
 
-## Tests and what is verified
+**Viewer keys:** F toggles friction, M and N change μ, P pauses, R restarts. The cable is
+coloured by segment tension.
 
-`tests/test_cable_friction.py` (32 tests; 34 with torch). The key ones:
-- μ = 0 equals MuJoCo's tendon exactly.
-- Pulling from rest gives the capstan profile at every hole the cable slid through.
-- Holding keeps tensions and shape.
-- Releasing makes the tension rise toward the tip, and the chain keeps more curl than a frictionless one.
-- Every tension ratio stays within the capstan bounds.
-- The friction step at each hole has the sign of the cable slip there.
-- **Under a constant servo command the chain comes to rest and friction does no positive work.**
-  This test fails on the first version in all 6 cases, so it guards against the bug.
-- The disabled switch is bit-identical to stock MuJoCo.
-- Per-cable μ, config validation, the predicted actuator force equals MuJoCo's, and torch equals numpy.
+**GPU check:** Stage A compares the torch and CPU versions. Stage B steps many MJWarp worlds with
+friction on and off. It reports NaNs, peak speed, the CPU/GPU difference, and the energy
+friction gave the robot (this must be ≤ 0).
 
-Checked in the development sandbox (CPU only): see the numbers above and the PR. Not verified
-here: a real GPU run, the live viewer window, and training with friction on.
+## Tests
 
-Cost: about 50 µs per step for two 40-site cables in Python (CPU path).
+`tests/test_cable_friction.py` has 33 tests (35 with torch):
+- the one-joint hysteresis against the quasi-static reference;
+- the capstan profile after a pull;
+- hold and release;
+- the tension bounds;
+- friction opposing the slip;
+- coming to rest under a constant servo command with no positive friction work (this fails on
+  the first version in all 6 cases);
+- bit-identical when off;
+- torch equals numpy.
 
-## What it changes (taper/length study)
+**Not verified here:** a real GPU run, the live viewer window, and training with friction on.
 
-The taper/length study (PR #9, branch `study/taper-selection`) was run with the first
-version. Its pull-from-rest results use the motor-driven case, where both versions agree.
-Its hysteresis, release and wrap results need to be re-run with this version before they
-are used.
+## Effect on PR #9 (taper study)
+
+PR #9 was run with the first version. Its pull-from-rest results are the motor-driven case,
+where both versions agree. Its hysteresis, release and wrap results must be re-run.
