@@ -99,20 +99,34 @@ the gather for MJWarp.
 
 ## Stability
 
-Friction by itself is a bounded force (never more than mu times the normal force at any
-hole). What can go wrong is the cable force that feeds it.
+Friction is a bounded force (never more than mu times the normal force at any hole), and
+the model never produced a NaN or a growing oscillation in any run. What it can do is
+store tension while the cable sticks and release it suddenly, which shows up as a fast
+snap of the distal units.
 
-| set-up (22.6 cm robot, 2 cables) | what we saw |
-|---|---|
-| cable force limited to about 30 N (actuator forcerange, or `max_tension`), mu up to 0.8, dt 5e-4 to 2e-3, kp 2500 to 12000 | peak joint speed 1 to 3 times the frictionless run; no NaN |
-| servo allowed up to 1000 N (spirob-mjlab's current forcerange) with friction on | tip units snap: peak speed hundreds of rad/s, independent of dt, so it is the physics of the model and not the integrator |
-| lagged correction instead of `step()` | unstable with kp 2500 at dt >= 1e-3 |
+Peak joint speed (rad/s) on the 22.6 cm robot, kp 2500, dt 1e-3, over the viewer's 5.5 s
+programme (pull cable 0, swap to cable 1, release, pull both, release):
 
-So with friction on, keep the cable force bounded near the real limit. Either set the actuator
-`forcerange` or pass `max_tension`; in correction mode the cap applies to the transmitted force.
-`max_tension=None` (default) caps nothing.
+| cable force limit | no friction | mu 0.3 | mu 0.6 |
+|---|---|---|---|
+| 10 N | 1.7 | 1.8 | 2.8 |
+| 30 N | 2.3 | 3.8 | 50 |
+| 100 N | 10.9 | 405 | 99 |
+| 300 N or 1000 N | 21 | 164 | 600 to 1200 |
 
-The viewer and the batch check below are for you to confirm this on your own settings.
+* Bound the cable force. Up to 30 N and mu 0.3, friction costs about 1.6 times the peak speed.
+  Above that limit the snaps grow quickly, because the sticking cable can store more tension.
+  Set the actuator `forcerange` near the real cable limit, or pass `max_tension` (a cap of 15 N
+  with mu 0.6 gave 5.2 rad/s; a 30 N cap with mu 0.6 still gave 50).
+* The size of the snap does not follow dt: mu 0.6 at 30 N gave 26, 38, 50 and 26 rad/s at dt
+  2.5e-4, 5e-4, 1e-3 and 2e-3. So it is the model, not the integrator. Whether the real printed
+  robot snaps like this at that mu is not known and is a question for system identification.
+* mu of about 0.45 and above at 30 N is already in the snapping regime (25 rad/s).
+* The lagged correction (`apply(correction=True)` after `mj_step`) is unstable with stiff servos
+  at dt >= 1e-3; `step()` avoids it.
+
+For training: start with friction off, then on at a small mu, and watch peak joint speed.
+`tools/check_cable_friction_gpu.py` prints it for batches of worlds.
 
 ## Try it
 
