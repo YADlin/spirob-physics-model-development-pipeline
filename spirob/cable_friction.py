@@ -15,26 +15,43 @@ many directions and hold a curl while the other cable moves.
 Model
 -----
 The routed cable is a chain of straight segments between the sites of the
-spatial tendon, ordered from the motor (base) to the tip. Every interior site
-is a contact where the cable changes direction by an angle alpha_k. Coulomb
-friction on a curved contact (the capstan relation) bounds the tension ratio
-across it:
+spatial tendon, ordered from the motor (base) to the tip, where the cable is
+anchored. Every interior site is a hole where the cable changes direction by an
+angle alpha_k. Coulomb friction on a curved contact (the capstan relation)
+bounds the tension ratio across it:
 
     T_{k-1} exp(-mu alpha_k)  <=  T_k  <=  T_{k-1} exp(+mu alpha_k)
 
-Inside these bounds the cable sticks and the segment keeps the tension it had;
-at a bound it slips. Updating the segments in order from the motor gives a
-rate-independent stick-slip law with memory:
+Which bound applies depends on the direction the cable slides through the hole,
+and for an inextensible cable anchored at the tip that direction is fixed by
+geometry: if D_k, the cable length beyond hole k, grows, cable must pass
+through hole k toward the tip, and friction makes the tip side the tighter one
+(upper bound); if D_k shrinks, the lower bound applies. Each hole keeps a slip
+state z_k in [-1, 1] that follows the cable's actual slip, with a short
+pre-slip length delta (``slip_length``):
 
-    T_0 = motor tension
-    T_k = clip(T_k_previous, T_{k-1} e^{-mu alpha_k}, T_{k-1} e^{+mu alpha_k})
+    z_k <- clip(z_k + (D_k - D_k_previous) / delta, -1, 1)
+    T_0 = motor tension,   T_k = T_{k-1} exp(mu alpha_k z_k)
 
-Pulling from rest gives the classic capstan profile T_k = T_0 e^{-mu sum alpha}
-(tension falls toward the tip). Releasing reverses the inequality that is
-active, so the distal tension can stay higher than the motor tension. Holding
-the motor still changes nothing, so a curl can be held while the other cable
-is used. With mu = 0 every segment carries T_0 and the model is exactly
-MuJoCo's ideal tendon.
+|z_k| = 1 is sliding (full capstan ratio); inside, the hole sticks and keeps
+its state, so a curl is held when nothing moves. The friction force therefore
+always opposes the cable's slip, and friction removes energy from the robot, as
+it must. Pulling the body into a curl gives the classic capstan profile
+T_k = T_0 e^{-mu sum alpha} (tension falls toward the tip); letting it unwind
+reverses it, so the distal tension can stay higher than the motor tension. With
+mu = 0 every segment carries T_0 and the model is exactly MuJoCo's ideal tendon.
+
+Note: an earlier version chose the bound from whether the motor tension was
+rising or falling. That is right only while the motor drives the motion; when
+the body moves for other reasons (inertia, the other cable, a servo spring) it
+pushed in the wrong direction about half the time, put energy into the robot
+and made it hunt under a constant command. The slip-based rule fixes that.
+
+delta is both physical (micro-slip and cable stretch between holes, a
+system-identification parameter) and numerical: inside the pre-slip zone the
+friction acts as a stiff spring evaluated explicitly. The 1 mm default was
+stable for mu up to 1 and time steps up to 5 ms on the 22.6 cm robot; 0.5 mm
+needed dt <= 2 ms and 0.2 mm needed dt <= 1 ms.
 
 The force on the joints is the sum over segments of tension times the
 segment's length gradient. A segment between two sites on adjacent bodies
@@ -58,24 +75,24 @@ identification). Nothing is assumed::
     cf = CableFriction.from_config(m, {"enabled": True, "mu": 0.35})
 
 While disabled, every call writes the ideal (uniform-tension) force, so the
-simulation is identical to a model without this module. Switching back on
-continues from the current tensions, with no jump.
+simulation is identical to a model without this module. Switching on starts
+from the uniform tension (no friction state), so there is no jump.
 
 Use
 ---
 MuJoCo (CPU), model with its own actuators on the cables (the generated SpiRob
 model has a ``motor`` on each cable; spirob-mjlab uses position servos). Keep
-the actuators as they are and add the friction as a correction::
+the actuators as they are and step through the module::
 
     cf = CableFriction(m, mu=0.2)
     for each step:
         d.ctrl[:] = command                      # as before
-        cf.apply(d, correction=True)             # adds only the friction effect
-        mujoco.mj_step(m, d)
+        cf.step(d)                               # mj_step1, friction correction, mj_step2
+    cf.reset()                                   # at every episode reset
 
-``correction=True`` reads each tendon's actuator force from the previous step
-and writes the difference between the frictional and the ideal (uniform)
-transmission into ``d.qfrc_applied`` (zero while disabled).
+The correction is the difference between the frictional and the ideal (uniform)
+transmission of the tension each actuator is about to apply, written into
+``d.qfrc_applied`` (zero while disabled).
 
 MuJoCo, force-controlled cables with idle motors::
 
@@ -86,7 +103,8 @@ MuJoCo, force-controlled cables with idle motors::
         mujoco.mj_step(m, d)
 
 mjlab / MJWarp (GPU, batched): MJWarp cannot load MuJoCo C plugins, so the
-model is written as array code. :func:`stick_slip_chain` and
+model is written as array code. :func:`slip_state_update`,
+:func:`segment_tensions`, :func:`distal_lengths` and
 :func:`contact_angles_from_sites` run unchanged on torch tensors of shape
 (num_envs, ...); see ``TorchCableFriction`` for the batched wrapper.
 """
@@ -96,7 +114,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["CableRoute", "CableFriction", "stick_slip_chain", "capstan_profile",
+__all__ = ["CableRoute", "CableFriction", "slip_state_update", "segment_tensions", "distal_lengths",
+           "capstan_profile",
            "contact_angles_from_sites", "TorchCableFriction", "tendon_jacobian"]
 
 
@@ -109,44 +128,44 @@ def _xp(a):
     return np
 
 
-def stick_slip_chain(t_prev, t0, alpha, mu):
-    """One update of the stick-slip capstan chain.
+def distal_lengths(p):
+    """Cable length beyond each interior site (hole), to the tip anchor.
 
-    t_prev : (..., K) segment tensions from the previous step (segment 1..K)
-    t0     : (...,)   motor tension (segment 0)
-    alpha  : (..., K) direction change at the contact before each segment, rad
-    mu     : friction coefficient (scalar or broadcastable)
-    returns (..., K) new segment tensions.  Works for numpy and torch.
+    p : (..., S, 3) site positions base -> tip
+    returns (..., S-2): D_k = sum of the segment lengths after hole k. numpy or torch.
     """
-    xp = _xp(t_prev)
-    lo_f = xp.exp(-mu * alpha)
-    hi_f = xp.exp(mu * alpha)
-    out = []
-    prev = t0
-    for k in range(t_prev.shape[-1]):
-        lo = prev * lo_f[..., k]
-        hi = prev * hi_f[..., k]
-        tk = xp.minimum(xp.maximum(t_prev[..., k], lo), hi)
-        out.append(tk)
-        prev = tk
-    return xp.stack(out, -1) if xp is not np else np.stack(out, -1)
+    xp = _xp(p)
+    v = p[..., 1:, :] - p[..., :-1, :]
+    if xp is np:
+        ell = np.linalg.norm(v, axis=-1)[..., 1:]
+        return np.flip(np.cumsum(np.flip(ell, -1), -1), -1)
+    ell = v.norm(dim=-1)[..., 1:]
+    return ell.flip(-1).cumsum(-1).flip(-1)
 
 
-def _chain_scalar(t_prev: np.ndarray, t0: float, alpha: np.ndarray, mu: float) -> np.ndarray:
-    """stick_slip_chain for one cable, in plain Python floats (about 30x faster
-    than numpy for the ~40 contacts of a SpiRob cable)."""
-    lo = np.exp(-mu * alpha).tolist()
-    tp = t_prev.tolist()
-    out = [0.0] * len(tp)
-    prev = t0
-    for k in range(len(tp)):
-        a = prev * lo[k]
-        b = prev / lo[k]
-        v = tp[k]
-        v = a if v < a else (b if v > b else v)
-        out[k] = v
-        prev = v
-    return np.array(out)
+def slip_state_update(z, dD, slip_length):
+    """Advance the slip state of every hole by the cable that passed through it.
+
+    z  : (..., K) slip state in [-1, 1] (-1: sliding toward the motor, +1: toward the tip)
+    dD : (..., K) change of the cable length beyond each hole since the last update (m)
+    slip_length : pre-slip length (m) over which the friction builds from 0 to full
+    """
+    xp = _xp(z)
+    w = z + dD / slip_length
+    if xp is np:
+        return np.clip(w, -1.0, 1.0)
+    return w.clamp(-1.0, 1.0)
+
+
+def segment_tensions(t0, alpha, z, mu):
+    """Tension of segments 1..K: T_k = T_{k-1} exp(mu alpha_k z_k), T_0 = t0.
+
+    t0 : (...,) motor tension; alpha, z : (..., K); mu scalar or broadcastable.
+    """
+    xp = _xp(alpha)
+    if xp is np:
+        return np.asarray(t0)[..., None] * np.exp(np.cumsum(mu * alpha * z, -1))
+    return t0[..., None] * xp.exp(xp.cumsum(mu * alpha * z, -1))
 
 
 def capstan_profile(t0: float, alpha: np.ndarray, mu: float, direction: int = +1) -> np.ndarray:
@@ -185,12 +204,14 @@ class CableFriction:
     """Stick-slip capstan friction for the spatial cable tendons of a model."""
 
     def __init__(self, m, tendons=("cable_0", "cable_1"), mu=0.2,
-                 mode: str = "stick_slip", enabled: bool = True, max_tension: float | None = None):
+                 mode: str = "stick_slip", enabled: bool = True, max_tension: float | None = None,
+                 slip_length: float = 1e-3):
         import mujoco
         if mode not in ("stick_slip", "pull"):
             raise ValueError(mode)
         self.m, self.mode = m, mode
         self.max_tension = max_tension
+        self.slip_length = slip_length
         self.routes: list[CableRoute] = []
         self._n_cables = len(tendons)
         self._enabled = bool(enabled)
@@ -235,7 +256,7 @@ class CableFriction:
         ``{"enabled": true, "mu": 0.35, "tendons": ["cable_0", "cable_1"]}``.
         Missing keys use the defaults (enabled, mu = 0.2)."""
         cfg = dict(cfg or {})
-        unknown = set(cfg) - {"enabled", "mu", "tendons", "mode", "max_tension"}
+        unknown = set(cfg) - {"enabled", "mu", "tendons", "mode", "max_tension", "slip_length"}
         if unknown:
             raise KeyError(f"unknown cable friction option(s): {sorted(unknown)}")
         args = {"enabled": cfg.get("enabled", True), "mu": cfg.get("mu", 0.2)}
@@ -243,8 +264,9 @@ class CableFriction:
             args["tendons"] = tuple(cfg["tendons"])
         if "mode" in cfg:
             args["mode"] = cfg["mode"]
-        if "max_tension" in cfg:
-            args["max_tension"] = cfg["max_tension"]
+        for key in ("max_tension", "slip_length"):
+            if key in cfg:
+                args[key] = cfg[key]
         args.update(kw)
         return cls(m, **args)
 
@@ -275,6 +297,20 @@ class CableFriction:
         self._max_tension = value
 
     @property
+    def slip_length(self) -> float:
+        """Pre-slip length delta (m): cable slip over which a hole goes from sticking to
+        full sliding friction. A system-identification parameter, and the numerical
+        stiffness of the stick phase: keep it >= 1 mm at a 5 ms time step."""
+        return self._slip_length
+
+    @slip_length.setter
+    def slip_length(self, value):
+        value = float(value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("slip_length must be a positive length in metres")
+        self._slip_length = value
+
+    @property
     def mu(self) -> np.ndarray:
         """Friction coefficient of each cable (the value used when enabled)."""
         return self._mu.copy()
@@ -297,7 +333,10 @@ class CableFriction:
 
     # -- state
     def reset(self):
+        """Forget the friction state (call at every episode reset)."""
         self.t_seg = [np.zeros(len(r.seg_dof)) for r in self.routes]
+        self.z = [np.zeros(len(r.seg_dof)) for r in self.routes]      # slip state per hole
+        self._dist = [None] * len(self.routes)                        # D_k at the last update
 
     # -- geometry
     @staticmethod
@@ -306,6 +345,8 @@ class CableFriction:
 
     # -- tension
     def update(self, d, tension) -> list[np.ndarray]:
+        """Advance the friction state to the current geometry and return the segment
+        tensions of every cable (segments 1..K, base -> tip). Call once per step."""
         out = []
         mus = self.mu_effective
         for i, (r, t0) in enumerate(zip(self.routes, tension)):
@@ -314,13 +355,19 @@ class CableFriction:
             if self._max_tension is not None:
                 t0 = min(t0, self._max_tension)
             mu = float(mus[i])
-            alpha = self.contact_angles(d, r)
+            p = d.site_xpos[r.site_ids]
+            alpha = contact_angles_from_sites(p)
+            dist = distal_lengths(p)
             if mu == 0.0:
+                self.z[i][:] = 0.0                             # no friction state while off
                 t = np.full(len(alpha), t0)                    # ideal tendon, same tension everywhere
             elif self.mode == "pull":
                 t = t0 * np.exp(-mu * np.cumsum(alpha))
             else:
-                t = _chain_scalar(self.t_seg[i], t0, alpha, mu)
+                if self._dist[i] is not None:
+                    self.z[i] = slip_state_update(self.z[i], dist - self._dist[i], self._slip_length)
+                t = segment_tensions(t0, alpha, self.z[i], mu)
+            self._dist[i] = dist
             self.t_seg[i] = t
             out.append(t)
         return out
@@ -374,8 +421,7 @@ class CableFriction:
         if correction and not self._enabled:
             d.qfrc_applied[dofs] = 0.0                # ideal tendon: nothing to add
             act_f = force_of(self.m, d)
-            for i, r in enumerate(self.routes):       # keep the memory consistent for a later switch-on
-                self.t_seg[i] = np.full(len(r.seg_dof), max(-act_f[r.tendon_id], 0.0))
+            self.update(d, [-act_f[r.tendon_id] for r in self.routes])   # track geometry for a later switch-on
             return np.zeros(self.m.nv)
         if correction:
             act_f = force_of(self.m, d)
@@ -518,8 +564,9 @@ class TorchCableFriction:
     """
 
     def __init__(self, m, tendons=("cable_0", "cable_1"), mu=0.2, enabled: bool = True,
-                 max_tension: float | None = None):
-        cf = CableFriction(m, tendons, mu, enabled=enabled, max_tension=max_tension)
+                 max_tension: float | None = None, slip_length: float = 1e-3):
+        cf = CableFriction(m, tendons, mu, enabled=enabled, max_tension=max_tension, slip_length=slip_length)
+        self.slip_length = cf.slip_length
         self._n_cables = len(tendons)
         self.enabled = bool(enabled)
         self.max_tension = cf.max_tension
@@ -531,6 +578,8 @@ class TorchCableFriction:
         self.joint_dofs = spans[0]
         self._span = np.flatnonzero(cf.routes[0].seg_dof >= 0)
         self.t_seg = None
+        self.z = None             # (n, C, K) slip state per hole
+        self._dist = None         # (n, C, K) cable length beyond each hole at the last call
         self._act = _cable_actuator_constants(m, [r.tendon_id for r in cf.routes])
 
     @property
@@ -575,23 +624,32 @@ class TorchCableFriction:
         return (-force * c("gear")).clamp_min(0.0)
 
     def reset(self, env_ids=None):
-        if self.t_seg is not None:
-            if env_ids is None:
-                self.t_seg.zero_()
-            else:
-                self.t_seg[env_ids] = 0.0
+        """Forget the friction state of the given environments (all if None)."""
+        if self.z is None:
+            return
+        idx = slice(None) if env_ids is None else env_ids
+        self.z[idx] = 0.0
+        self.t_seg[idx] = 0.0
+        self._dist[idx] = float("nan")        # the next call takes the geometry as the new reference
 
     def __call__(self, site_xpos, tension, ten_J_joints, ideal_tension=None):
         import torch
         alpha = contact_angles_from_sites(site_xpos)                      # (n, C, K)
-        if self.t_seg is None or self.t_seg.shape != alpha.shape:
+        dist = distal_lengths(site_xpos)                                   # (n, C, K)
+        if self.z is None or self.z.shape != alpha.shape:
+            self.z = torch.zeros_like(alpha)
             self.t_seg = torch.zeros_like(alpha)
+            self._dist = dist.clone()
         mu = self._mu if self.enabled else np.zeros(self._n_cables)
         mu = torch.as_tensor(mu, dtype=alpha.dtype, device=alpha.device).view(1, -1, 1)
         tension = torch.nan_to_num(tension, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
         if self.max_tension is not None:
             tension = tension.clamp_max(self.max_tension)
-        t = stick_slip_chain(self.t_seg, tension, alpha, mu)
+        dD = torch.nan_to_num(dist - self._dist, nan=0.0)
+        z = slip_state_update(self.z, dD, self.slip_length)
+        self.z = torch.where(mu > 0, z, torch.zeros_like(z))
+        self._dist = dist.clone()
+        t = segment_tensions(tension, alpha, self.z, mu)
         self.t_seg = t
         span = torch.as_tensor(self._span, device=t.device)
         f = -(t.index_select(-1, span) * ten_J_joints).sum(1)

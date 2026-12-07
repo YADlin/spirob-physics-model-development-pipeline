@@ -7,7 +7,8 @@ import mujoco
 import numpy as np
 import pytest
 
-from spirob.cable_friction import CableFriction, capstan_profile, stick_slip_chain, tendon_jacobian
+from spirob.cable_friction import (CableFriction, capstan_profile, distal_lengths, segment_tensions,
+                                   slip_state_update, tendon_jacobian)
 
 
 def _chain_xml(n_links: int = 5, offset: float = 0.006, length: float = 0.02, actuator: str | None = None,
@@ -67,44 +68,87 @@ def test_zero_friction_equals_mujoco_tendon(model):
     np.testing.assert_allclose(f, -3.0 * J[1], atol=1e-12)
 
 
+def _pull_chain(m, d, cf, t_end, steps=4000, t_start=0.0):
+    """Force-controlled pull of cable 1, ramped over the first half, then held."""
+    for k in range(steps):
+        cf.apply(d, tension=[0.0, t_start + (t_end - t_start) * min(1.0, k / (steps / 2))])
+        mujoco.mj_step(m, d)
+
+
 def test_pull_from_rest_is_capstan(model):
+    """Pulling the chain into a curl: every hole the cable slid through by more than the
+    pre-slip length is at full friction, and the tension follows the capstan profile."""
     m, d = model
-    cf = CableFriction(m, mu=0.3)
-    d.qpos[:] = 0.3
     mujoco.mj_forward(m, d)
-    t = cf.update(d, [0.0, 5.0])[1]
-    alpha = cf.contact_angles(d, cf.routes[1])
-    np.testing.assert_allclose(t, capstan_profile(5.0, alpha, 0.3), rtol=1e-12)
-    assert np.all(np.diff(t) <= 1e-12)       # falls toward the tip
+    cf = CableFriction(m, mu=0.3)
+    r = cf.routes[1]
+    d_rest = distal_lengths(d.site_xpos[r.site_ids])
+    _pull_chain(m, d, cf, 5.0)
+    slid = np.abs(distal_lengths(d.site_xpos[r.site_ids]) - d_rest) > cf.slip_length
+    assert slid[:4].all()                                  # the cable really slid at the proximal holes
+    np.testing.assert_allclose(cf.z[1][slid], -1.0, atol=0.01)
+    alpha = cf.contact_angles(d, r)
+    n = np.argmin(slid) if not slid.all() else len(slid)  # the slid holes form a prefix from the base
+    np.testing.assert_allclose(cf.t_seg[1][:n], capstan_profile(5.0, alpha[:n], 0.3), rtol=0.01)
+    assert np.all(np.diff(cf.t_seg[1]) <= 1e-12)          # falls toward the tip
 
 
 def test_hold_and_release_memory(model):
     m, d = model
-    cf = CableFriction(m, mu=0.3)
-    d.qpos[:] = 0.3
     mujoco.mj_forward(m, d)
-    pulled = cf.update(d, [0.0, 5.0])[1].copy()
-    held = cf.update(d, [0.0, 5.0])[1]
-    np.testing.assert_allclose(held, pulled)            # holding changes nothing
-    rel = cf.update(d, [0.0, 2.0])[1]
+    cf = CableFriction(m, mu=0.3)
+    _pull_chain(m, d, cf, 5.0)
+    pulled, q_pulled = cf.t_seg[1].copy(), d.qpos.copy()
+    _pull_chain(m, d, cf, 5.0, steps=2000, t_start=5.0)  # hold the motor: nothing changes
+    np.testing.assert_allclose(cf.t_seg[1], pulled, atol=1e-6)
+    np.testing.assert_allclose(d.qpos, q_pulled, atol=1e-6)
+    _pull_chain(m, d, cf, 2.0, t_start=5.0)              # release to 2 N
+    rel = cf.t_seg[1]
+    assert rel.max() > 2.05                                # the tension now rises toward the tip
+    assert np.all(rel <= pulled + 1e-9)
     alpha = cf.contact_angles(d, cf.routes[1])
-    # release: tension may now rise toward the tip, never above the old value
-    assert rel[-1] > 2.0 * math.exp(-0.3 * alpha.sum())
-    assert np.all(rel <= pulled + 1e-12)
-    assert np.all(rel <= 2.0 * np.exp(0.3 * np.cumsum(alpha)) + 1e-12)
+    assert np.all(rel <= 2.0 * np.exp(0.3 * np.cumsum(alpha)) + 1e-9)
+    # a frictionless chain at 2 N relaxes further than the chain released to 2 N with friction
+    m0, d0 = mujoco.MjModel.from_xml_string(_chain_xml()), None
+    d0 = mujoco.MjData(m0)
+    mujoco.mj_forward(m0, d0)
+    _pull_chain(m0, d0, CableFriction(m0, mu=0.0), 2.0)
+    assert d.qpos.sum() > d0.qpos.sum() + 0.05
 
 
-def test_chain_bounds_property():
+def test_tension_ratio_bounds_and_slip_state_property():
     rng = np.random.default_rng(1)
     for _ in range(50):
         K = 12
         alpha = rng.uniform(0, 0.6, K)
-        t_prev = rng.uniform(0, 10, K)
+        z = slip_state_update(rng.uniform(-1, 1, K), rng.normal(0, 2e-3, K), 1e-3)
+        assert np.all(np.abs(z) <= 1.0)
         t0 = rng.uniform(0, 10)
-        t = stick_slip_chain(t_prev, t0, alpha, 0.25)
+        t = segment_tensions(t0, alpha, z, 0.25)
         prev = np.r_[t0, t[:-1]]
         assert np.all(t >= prev * np.exp(-0.25 * alpha) - 1e-12)
         assert np.all(t <= prev * np.exp(0.25 * alpha) + 1e-12)
+
+
+def test_friction_opposes_the_cable_slip(model):
+    """The friction force at every hole points against the cable's slip there:
+    the tension step across hole k has the sign of the change of the cable length beyond it."""
+    m, d = model
+    mujoco.mj_forward(m, d)
+    cf = CableFriction(m, mu=0.4, slip_length=1e-4)
+    rng = np.random.default_rng(3)
+    r = cf.routes[1]
+    cf.update(d, [0.0, 4.0])                               # the first call only records the geometry
+    for _ in range(30):
+        before = distal_lengths(d.site_xpos[r.site_ids])
+        d.qpos[:] = np.clip(d.qpos + rng.normal(0, 0.05, m.nq), -0.5, 0.5)
+        mujoco.mj_forward(m, d)
+        t = cf.update(d, [0.0, 4.0])[1]
+        dD = distal_lengths(d.site_xpos[r.site_ids]) - before
+        step = np.diff(np.r_[4.0, t])
+        alpha = cf.contact_angles(d, r)
+        moved = (np.abs(dD) > 2e-4) & (alpha > 1e-3)      # slid past the pre-slip length, at a bend
+        assert np.all(np.sign(step[moved]) == np.sign(dD[moved]))
 
 
 def test_correction_mode_matches_direct(model):
@@ -112,16 +156,18 @@ def test_correction_mode_matches_direct(model):
     xml = _chain_xml().replace("</mujoco>", '<actuator><motor tendon="cable_1" gear="1"/></actuator></mujoco>')
     m2 = mujoco.MjModel.from_xml_string(xml)
     d2 = mujoco.MjData(m2)
-    d2.qpos[:] = 0.25
     d2.ctrl[0] = -4.0
-    mujoco.mj_forward(m2, d2)
     cf2 = CableFriction(m2, mu=0.2)
-    cf2.apply(d2, correction=True)
-    total = d2.qfrc_applied + d2.qfrc_actuator
-    d.qpos[:] = 0.25
-    mujoco.mj_forward(m, d)
     cf = CableFriction(m, mu=0.2)
-    direct = cf.generalized_force(d, [0.0, 4.0])
+    for q in (0.1, 0.25):                         # bend further between calls so the cable slips
+        d2.qpos[:] = q
+        mujoco.mj_forward(m2, d2)
+        cf2.apply(d2, correction=True)
+        d.qpos[:] = q
+        mujoco.mj_forward(m, d)
+        direct = cf.generalized_force(d, [0.0, 4.0])
+    total = d2.qfrc_applied + d2.qfrc_actuator
+    assert not np.allclose(direct, -4.0 * tendon_jacobian(m, d)[1], atol=1e-6)    # friction acted
     np.testing.assert_allclose(total, direct, atol=1e-10)
 
 
@@ -206,8 +252,11 @@ def test_disabled_tension_mode_is_the_ideal_tendon(model):
     np.testing.assert_allclose(f, -2.0 * J[0] - 3.0 * J[1], atol=1e-12)
     cf.enabled = True
     np.testing.assert_allclose(cf.generalized_force(d, [2.0, 3.0]), f, atol=1e-12)    # no jump at switch-on
-    pulled = cf.generalized_force(d, [2.0, 6.0])                                      # friction acts from the next change
-    assert not np.allclose(pulled, -2.0 * J[0] - 6.0 * J[1], atol=1e-6)
+    d.qpos[:] = np.linspace(0.2, 0.5, m.nq)                                           # the cable slips
+    mujoco.mj_forward(m, d)
+    moved = cf.generalized_force(d, [2.0, 3.0])
+    J = tendon_jacobian(m, d)
+    assert not np.allclose(moved, -2.0 * J[0] - 3.0 * J[1], atol=1e-6)
 
 
 def test_switching_on_midrun_has_no_jump(model):
@@ -219,8 +268,10 @@ def test_switching_on_midrun_has_no_jump(model):
     cf.enabled = True
     on_first = cf.generalized_force(d, [0.0, 4.0])      # the cable is still at its flat tension: nothing changes
     np.testing.assert_allclose(on_first, off, atol=1e-12)
-    pulled = cf.generalized_force(d, [0.0, 6.0])        # friction acts from the next change on
-    assert not np.allclose(pulled, -6.0 * tendon_jacobian(m, d)[1], atol=1e-6)
+    d.qpos[:] = 0.45                                     # friction acts once the cable slips
+    mujoco.mj_forward(m, d)
+    pulled = cf.generalized_force(d, [0.0, 4.0])
+    assert not np.allclose(pulled, -4.0 * tendon_jacobian(m, d)[1], atol=1e-6)
 
 
 def test_coefficient_is_validated_and_per_cable(model):
@@ -242,18 +293,22 @@ def test_coefficient_is_validated_and_per_cable(model):
 
 def test_per_cable_coefficient_changes_only_that_cable(model):
     m, d = model
-    d.qpos[:] = 0.3
-    mujoco.mj_forward(m, d)
     cf = CableFriction(m, mu=[0.0, 0.5])
-    t = cf.update(d, [5.0, 5.0])
+    for q in (0.1, 0.4):                                 # both cables slip
+        d.qpos[:] = q
+        mujoco.mj_forward(m, d)
+        t = cf.update(d, [5.0, 5.0])
     np.testing.assert_allclose(t[0], 5.0)
     assert t[1][-1] < 5.0
 
 
 def test_from_config(model):
     m, _ = model
-    cf = CableFriction.from_config(m, {"enabled": False, "mu": 0.35, "max_tension": 25.0})
-    assert not cf.enabled and cf.max_tension == 25.0
+    cf = CableFriction.from_config(m, {"enabled": False, "mu": 0.35, "max_tension": 25.0, "slip_length": 5e-4})
+    assert not cf.enabled and cf.max_tension == 25.0 and cf.slip_length == 5e-4
+    for bad in (0.0, -1e-3, float("nan")):
+        with pytest.raises(ValueError):
+            cf.slip_length = bad
     np.testing.assert_array_equal(cf.mu, [0.35, 0.35])
     assert CableFriction.from_config(m).enabled and CableFriction.from_config(m, None).mu[0] == 0.2
     with pytest.raises(KeyError):
@@ -308,6 +363,27 @@ def test_friction_does_not_destabilise_a_servo_driven_chain(timestep, mu):
         assert np.all(np.isfinite(d.qpos)) and d.warning[mujoco.mjtWarning.mjWARN_BADQACC].number == 0
         peaks[coeff] = vmax
     assert peaks[mu] < 5.0 * peaks[0.0] + 5.0, peaks
+
+
+@pytest.mark.parametrize("timestep", [1e-4, 5e-4])
+@pytest.mark.parametrize("mu", [0.05, 0.3, 0.8])
+def test_comes_to_rest_under_a_constant_command(timestep, mu):
+    """Move, then hold the servo command constant: with friction on the chain must come
+    to rest like the frictionless one, and friction must never add energy.
+    (The first version of the module failed this: it chose the friction direction from
+    the motor tension, put energy in and made the robot hunt under a constant command.)"""
+    m, d, L0 = _servo_model(timestep=timestep, actuator="servo")
+    cf = CableFriction(m, mu=mu)
+    work, late = 0.0, 0.0
+    n = int(3.5 / timestep)
+    for k in range(n):
+        d.ctrl[:] = L0 - np.array([0.014, 0.0]) * min(1.0, k * timestep / 0.3)
+        cf.step(d)
+        work += float(d.qfrc_applied @ d.qvel) * timestep
+        if k > n - int(0.5 / timestep):
+            late = max(late, float(np.abs(d.qvel).max()))
+    assert late < 1e-3, late                     # at rest during the last 0.5 s
+    assert work <= 1e-9, work                    # friction only removes energy
 
 
 def test_toggling_every_step_block_stays_bounded():

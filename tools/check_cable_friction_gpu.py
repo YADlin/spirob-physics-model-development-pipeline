@@ -12,8 +12,9 @@ carried along.
 Stage B also needs ``mujoco_warp`` (what mjlab runs on). It steps many worlds with
 friction on and off, using the same command programme as the CPU reference, and
 reports NaNs, peak joint speed and the difference from the CPU reference over the
-first 0.2 s. A friction-on run is expected to stay within a small multiple of the
-friction-off run; larger means the friction is destabilising the motion.
+first 0.2 s, and the energy friction gave the robot. Friction must only remove energy
+(<= 0), and the friction-on motion should stay within a small multiple of the
+friction-off motion; anything else means the friction is destabilising the motion.
 
 The cable actuators are either the model's own motors (``--actuator motor``,
 force in newtons) or position servos like spirob-mjlab's (``--actuator servo``,
@@ -37,10 +38,12 @@ from spirob.cable_friction import CableFriction, TorchCableFriction, tendon_jaco
 
 
 # --------------------------------------------------------------------- model / programme
-def load_model(xml: str, actuator: str, fmax: float, dt: float | None, kp: float, kv: float):
+def load_model(xml: str, actuator: str, fmax: float, dt: float | None, kp: float, kv: float, integrator: str | None = None):
     m = mujoco.MjModel.from_xml_path(xml)
     if dt:
         m.opt.timestep = dt
+    if integrator:
+        m.opt.integrator = getattr(mujoco.mjtIntegrator, "mjINT_" + integrator.upper())
     for a in range(m.nu):
         if actuator == "servo":
             m.actuator_gaintype[a] = mujoco.mjtGain.mjGAIN_FIXED
@@ -169,6 +172,7 @@ def stage_b(m, args, seeds) -> bool:
             ten_J = wp.to_torch(dd.ten_J)
             progt = torch.as_tensor(prog, dtype=torch.float32, device=dev)
             vmax = torch.zeros(n, device=dev)
+            work = torch.zeros(n, device=dev, dtype=torch.float64)
             traj = []
             t0 = time.time()
             step = 0
@@ -180,6 +184,7 @@ def stage_b(m, args, seeds) -> bool:
                     qfrc[:, dofs] = tcf(site_x[:, sites], tension, J_gather(ten_J), ideal_tension=tension)
                     mjw.step2(mm, dd)
                     vmax = torch.maximum(vmax, qvel.abs().amax(1))
+                    work += (qfrc * qvel).sum(1).double() * m.opt.timestep     # energy friction gave the robot
                     step += 1
                     if step == ref_steps:
                         traj = qpos[:8].clone().cpu().numpy()
@@ -187,12 +192,12 @@ def stage_b(m, args, seeds) -> bool:
                 torch.cuda.synchronize()
             wall = time.time() - t0
             results[friction] = dict(
-                nan=int((~torch.isfinite(qpos).all(1)).sum()), vmax=vmax, traj=traj,
+                nan=int((~torch.isfinite(qpos).all(1)).sum()), vmax=vmax, traj=traj, work=work.cpu().numpy(),
                 sps=step * n / wall)
     # CPU reference for the first worlds
     ref = []
     for w in range(min(8, n)):
-        mc = load_model(args.xml, args.actuator, args.fmax, args.dt, args.kp, args.kv)
+        mc = load_model(args.xml, args.actuator, args.fmax, args.dt, args.kp, args.kv, args.integrator)
         dc = mujoco.MjData(mc)
         cf = CableFriction(mc, mu=args.mu, max_tension=args.max_tension, enabled=True)
         for i in range(ref_steps):
@@ -209,8 +214,12 @@ def stage_b(m, args, seeds) -> bool:
           f"  on median {np.median(v1):.1f} / max {v1.max():.1f} rad/s")
     print(f"  CPU vs MJWarp, friction on, first 0.2 s, largest joint-angle difference: {par:.2e} rad")
     print(f"  speed             : {results[False]['sps']:.0f} (off) and {results[True]['sps']:.0f} (on) world-steps per second")
-    good = results[True]["nan"] == 0 and results[False]["nan"] == 0 and v1.max() < 5.0 * v0.max() + 5.0 and par < 5e-2
-    print("  " + ("PASS" if good else "FAIL: friction-on motion exceeds 5x the friction-off motion, or a NaN, or CPU and GPU disagree"))
+    w = results[True]["work"]
+    print(f"  energy friction gave the robot (must be <= 0): max over worlds {w.max():+.2e} J, median {np.median(w):+.2e} J")
+    good = (results[True]["nan"] == 0 and results[False]["nan"] == 0 and v1.max() < 5.0 * v0.max() + 5.0
+            and par < 5e-2 and w.max() <= 1e-6)
+    print("  " + ("PASS" if good else "FAIL: a NaN, friction-on motion over 5x friction-off, CPU and GPU disagree, "
+                                 "or friction put energy into the robot"))
     return good
 
 
@@ -245,6 +254,7 @@ def main():
     ap.add_argument("--fmax", type=float, default=30.0, help="cable force limit (N)")
     ap.add_argument("--max-tension", type=float, default=None, help="optional cap on the transmitted tension (N)")
     ap.add_argument("--dt", type=float, default=None, help="physics time step (s); default: the model's")
+    ap.add_argument("--integrator", default=None, help="euler, implicit or implicitfast; default: the model's (spirob-mjlab uses euler)")
     ap.add_argument("--kp", type=float, default=2500.0)
     ap.add_argument("--kv", type=float, default=20.0)
     ap.add_argument("--stage", choices=["a", "b", "both"], default="both")
@@ -254,7 +264,7 @@ def main():
     ap.add_argument("--nconmax", type=int, default=100)
     ap.add_argument("--njmax", type=int, default=400)
     args = ap.parse_args()
-    m = load_model(args.xml, args.actuator, args.fmax, args.dt, args.kp, args.kv)
+    m = load_model(args.xml, args.actuator, args.fmax, args.dt, args.kp, args.kv, args.integrator)
     seeds = list(range(args.n_envs))
     ok = stage_a(m, args, seeds) if args.stage in ("a", "both") else True
     if args.stage in ("b", "both"):
