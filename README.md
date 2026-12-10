@@ -144,6 +144,13 @@ These keys belong inside a `"build": {...}` object. The two example build entrie
 | `cad_profile` | `fabrication` | `fabrication` fuses a central elastic core and optional channels. `simulation` assembles the rigid link surfaces; it is not necessarily one printable part. |
 | `elastic_core_percent` | `5` (%) | Core **X width for 2 cables**, **diameter for n≥3**, as a percentage of the local continuous reference width. Strictly between 0 and 100; `5` means 5%. Narrows continuously from base to tip. |
 | `cable_hole_diameter_mm` | `0` mm | Fabrication channel diameter; 0 leaves CAD undrilled. Positive diameters require fabrication profile. Does not change tendon display width or simulation mass. |
+| `cable_hole_mode` | `straight` | `straight`: the constant `cable_hole_diameter_mm` bore. `tapered`: the original SpiRobs four-knob hole below; set `cable_hole_diameter_mm` to 0. See [Tapered and teardrop cable holes](#tapered-and-teardrop-cable-holes). |
+| `tip_hole_diameter_mm` / `base_hole_diameter_mm` | `1.4` / `3.0` mm | Tapered hole diameter at the tip / base plane; linear in between. |
+| `tip_hole_position_pct` / `base_hole_position_pct` | `50` / `90` (%) | Hole centre at the tip / base plane, as % of that end link's widest half-section from the centreline. |
+| `teardrop_holes` | `false` | 45° teardrop section (support-free hole roof), straight or tapered holes. |
+| `teardrop_up` | `thickness` | Direction the apex points: `thickness` (+Y, printed flat) or `width` (+X, printed on its side). |
+| `cable_sites` | `auto` | MJCF sites: `auto` = hole centreline for tapered holes, else `inward_shift`; `hole_spine_wall` puts the cable against the centreline-side wall. |
+| `cable_diameter_mm` | `0.44` mm | Cable diameter used by `hole_spine_wall` sites only. |
 | `fuse_cad` | `false` | Fuse simulation-profile solids where possible. Fabrication is already fused. Requires CAD. |
 | `iges` | `false` | Also export trimmed IGES BRep, in mm. Requires CAD; STEP remains the preferred solid exchange format. |
 
@@ -518,3 +525,50 @@ settings, support generation or hole fit after printing.
 ![Website cross-section showing the straight fabrication bores](docs/figures/cable-bore-preview.png)
 
 See [the bore update notes](docs/engineering/CABLE_BORE_UPDATE.md) for the route definition, export checks and findings from the supplied CAD files.
+
+
+## Tapered and teardrop cable holes
+
+`cable_hole_mode: "tapered"` reproduces the four hole knobs of the original SpiRobs
+design tool (Zhanchi Wang, OpenSpiRobs; clean-room implementation). Each cable gets
+one straight hole from the base plane to the tip plane:
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `base_hole_position_pct` | 90 % | Hole centre at the base plane, % of the base link's widest half-section from the centreline |
+| `tip_hole_position_pct` | 50 % | Same at the tip plane, relative to the tip link |
+| `base_hole_diameter_mm` | 3.0 mm | Diameter at the base plane |
+| `tip_hole_diameter_mm` | 1.4 mm | Diameter at the tip plane; linear in between (a cone) |
+
+Unlike straight bores, **tapered holes also move the MJCF cable sites**. Each site
+keeps the axial position of its surface attachment and moves radially onto the hole
+centreline (`cable_sites: auto`/`hole_axis`). `hole_spine_wall` instead places
+the cable centre against the centreline-side wall, at hole radius minus cable
+radius, where a tensioned cable bears. Only `<site pos>` values change; bodies,
+joints, meshes, inertias and colliders stay as they are. Leaving
+`cable_hole_mode` unset keeps every output byte-identical to earlier versions.
+
+`teardrop_holes: true` adds a 45° apex at √2·r to every hole section so the roof prints
+without support. Point it at the print-up direction: `thickness` when the robot is
+printed lying flat (the upstream default), `width` when it is printed on its side.
+
+**Check the wall.** The percentages are relative to each end link only, so a big
+hole near the surface can break out where links narrow. With the upstream defaults
+(3 mm at 90 %) on `examples/params-two-cable.json`, the hole breaks 0.32 mm through
+the outer wall at link 2; 85 % leaves 0.40 mm (one 0.4 mm nozzle line). The CAD
+export measures the outer-wall, elastic-core and top/bottom-face clearance at every
+link end, prints a `WARNING`, and records `cable_holes.min_clearance_mm` and
+`warnings` in `spirob_cad_report.json`. The website shows the same outer-wall
+warning while you edit. The usual topology checks still apply: one solid,
+unobstructed bores in STEP/IGES/STL.
+
+```bash
+uv run python build.py --params examples/params-two-cable.json --cad --no-preview \
+  --cable-hole-mode tapered --base-hole-position-pct 85 --teardrop-holes \
+  --output-dir build/tapered-holes
+```
+
+In the website, open **03 · Elastic core & channels** and set **Cable hole type** to
+*tapered*; the four knobs then appear. The cross-section, side profiles and 3D view
+show the tapered (and teardrop) openings, and the blue simulation routes follow the hole.
+

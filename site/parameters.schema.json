@@ -419,6 +419,18 @@
           "exclusiveMinimum": 0,
           "x-hidden": true
         },
+        "cable_hole_mode": {
+          "title": "Cable hole type",
+          "description": "Straight: one constant-diameter bore per cable along the simulation route (diameter below). Tapered: the original SpiRobs four-knob hole, with tip/base diameter and tip/base position as a % of the local half-width; MJCF cable sites then follow the hole centreline.",
+          "default": "straight",
+          "type": "string",
+          "x-unit": "",
+          "x-group": "fabrication",
+          "enum": [
+            "straight",
+            "tapered"
+          ]
+        },
         "cable_hole_diameter_mm": {
           "title": "Cable channel diameter",
           "description": "Diameter of straight fabrication bores in mm; zero leaves the CAD undrilled. Bores connect first/last simulation routing anchors and extend to the end planes. The Cable holes overlay shows their openings; blue simulation routes remain separate.",
@@ -426,7 +438,98 @@
           "type": "number",
           "x-unit": "mm",
           "x-group": "fabrication",
-          "minimum": 0
+          "minimum": 0,
+          "x-holes": "straight"
+        },
+        "tip_hole_diameter_mm": {
+          "title": "Tip hole diameter",
+          "description": "Tapered hole diameter at the tip plane. The diameter changes linearly to the base value. Original SpiRobs default 1.4 mm.",
+          "default": 1.4,
+          "type": "number",
+          "x-unit": "mm",
+          "x-group": "fabrication",
+          "exclusiveMinimum": 0,
+          "x-holes": "tapered"
+        },
+        "base_hole_diameter_mm": {
+          "title": "Base hole diameter",
+          "description": "Tapered hole diameter at the base plane. Original SpiRobs default 3.0 mm.",
+          "default": 3.0,
+          "type": "number",
+          "x-unit": "mm",
+          "x-group": "fabrication",
+          "exclusiveMinimum": 0,
+          "x-holes": "tapered"
+        },
+        "tip_hole_position_pct": {
+          "title": "Tip hole position",
+          "description": "Hole centre at the tip plane, as a percentage of the tip link's widest half-section measured from the centreline (0 = centreline, 100 = outer surface). Original SpiRobs default 50%.",
+          "default": 50,
+          "type": "number",
+          "x-unit": "%",
+          "x-group": "fabrication",
+          "minimum": 0,
+          "maximum": 100,
+          "x-holes": "tapered"
+        },
+        "base_hole_position_pct": {
+          "title": "Base hole position",
+          "description": "Hole centre at the base plane, as a percentage of the base link's widest half-section from the centreline. Original SpiRobs default 90%. The CAD export refuses a hole that breaks through the wall or into the elastic core.",
+          "default": 90,
+          "type": "number",
+          "x-unit": "%",
+          "x-group": "fabrication",
+          "minimum": 0,
+          "maximum": 100,
+          "x-holes": "tapered"
+        },
+        "teardrop_holes": {
+          "title": "Teardrop holes",
+          "description": "Add a 45\u00b0 apex to every hole section so its roof prints without support. Works with straight and tapered holes; requires drilled holes.",
+          "default": false,
+          "type": "boolean",
+          "x-unit": "",
+          "x-group": "fabrication"
+        },
+        "teardrop_up": {
+          "title": "Teardrop points to",
+          "description": "Print-up direction of the teardrop apex. Thickness: the robot printed lying flat (original SpiRobs default). Width: printed on its side, bending plane vertical.",
+          "default": "thickness",
+          "type": "string",
+          "x-unit": "",
+          "x-group": "fabrication",
+          "enum": [
+            "thickness",
+            "width"
+          ],
+          "x-enum-labels": {
+            "thickness": "+thickness (printed flat)",
+            "width": "+width (printed on side)"
+          }
+        },
+        "cable_sites": {
+          "title": "MJCF cable sites",
+          "description": "Auto: hole centreline for tapered holes, otherwise the inward-shift route. Hole spine wall: the cable centre against the centreline-side wall of the hole (hole radius minus cable radius), where a tensioned cable bears. Hole options require tapered holes.",
+          "default": "auto",
+          "type": "string",
+          "x-unit": "",
+          "x-group": "fabrication",
+          "enum": [
+            "auto",
+            "inward_shift",
+            "hole_axis",
+            "hole_spine_wall"
+          ]
+        },
+        "cable_diameter_mm": {
+          "title": "Cable diameter",
+          "description": "Used only for hole-spine-wall sites. 0.44 mm braided line by default.",
+          "default": 0.44,
+          "type": "number",
+          "x-unit": "mm",
+          "x-group": "fabrication",
+          "exclusiveMinimum": 0,
+          "x-holes": "tapered"
         },
         "collision_corner_radius_ratio": {
           "title": "Compound corner radius ratio",
