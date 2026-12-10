@@ -96,8 +96,10 @@ def build_cad(units, geometry, params, *, profile='fabrication', plain=False,
     def neck_at(z_mm):
         return percent/100 * reference_width_at(width_law, z_mm/1000)*1000
     hole = _positive('cable_hole_diameter_mm', cable_hole_diameter_mm, True)
+    from spirob.cable_holes import bore_specs, cutter_for_bore, hole_clearances, hole_report
+    bores = bore_specs(geometry, params, hole)
     n = geometry.inputs.n_cables
-    if profile == 'simulation' and (hole or flat_thickness_m is not None or flat_edge_ratio is not None):
+    if profile == 'simulation' and (bores or flat_thickness_m is not None or flat_edge_ratio is not None):
         raise ValueError('Manufacturing thickness/hole overrides require profile=fabrication')
     from spirob.mesh_assets import mesh_assets
     assets = mesh_assets(geometry, 'shared')
@@ -161,17 +163,40 @@ def build_cad(units, geometry, params, *, profile='fabrication', plain=False,
     else:
         combined = cq.Compound.makeCompound(shapes)
     before_volume = combined.Volume()
-    from spirob.fabrication_routes import cable_hole_axes, cylinder_for_axis
-    axes = cable_hole_axes(geometry) if hole else []
-    for axis in axes:
-        # One straight cylinder: no rounded sweep joints, self-intersections,
-        # spherical/toric transition patches, or long remote extensions.
-        tool = cylinder_for_axis(axis, hole)
+    legacy_bores = all(b['mode'] == 'straight' and not b['teardrop'] for b in bores)
+    clearances, hole_warnings = None, []
+    if bores and not legacy_bores:
+        # Holes placed by percentage can break out of a thin wall or into the
+        # elastic core; measure it before cutting and warn with the shortfall.
+        core_half = lambda z: percent/100*reference_width_at(width_law, z)/2
+        half_t = None
+        if n == 2 and not plain and scaled_flat and law:
+            edge_ratio = params.get('hex_edge_ratio', 1.) if hex_section else 1.
+            # Rectangular: full half-thickness. Hex: it falls linearly to the
+            # edge ratio at the outer surface, so evaluate at the hole's outer edge.
+            half_t = lambda z, x, surface: thickness_at_z(law, z)/2*(1-(1-edge_ratio)*min(x/surface, 1.))
+        clearances = hole_clearances(geometry, params, bores, core_half, half_t)
+        for c in clearances:
+            for key, what in (('wall_m', 'outer wall'), ('core_m', 'elastic core'),
+                              ('thickness_m', 'top/bottom face')):
+                if c[key] is not None and c[key] < 0:
+                    # The upstream tool cuts such holes silently. Warn loudly instead;
+                    # topology checks below still reject disconnected or blocked parts.
+                    hole_warnings.append(f"Cable {c['cable_index']}: hole breaks through the {what} by "
+                                         f"{-c[key]*1000:.3f} mm; reduce its position % or diameter")
+        for w in hole_warnings:
+            print('WARNING: ' + w, flush=True)
+    for bore in bores:
+        # One straight cutter per cable (cylinder, cone or teardrop loft): no
+        # rounded sweep joints, self-intersections or remote extensions.
+        tool = cutter_for_bore(bore)
         combined = combined.cut(tool).clean()
         if not combined.intersect(tool).Volume() <= 1e-6:
-            raise ValueError(f"Cable {axis['cable_index']}: material obstructs the bore")
-    if hole and before_volume-combined.Volume() <= 1e-6:
+            raise ValueError(f"Cable {bore['cable_index']}: material obstructs the bore")
+    if bores and before_volume-combined.Volume() <= 1e-6:
         raise ValueError('Cable paths removed no material; inspect routing')
+    axes = [{k: v for k, v in b.items() if k not in ('mode', 'base_diameter_mm', 'tip_diameter_mm', 'teardrop', 'teardrop_up')}
+            for b in bores] if legacy_bores else []
     if not combined.isValid() or combined.Volume() <= 0:
         raise ValueError('CAD boolean operations produced invalid geometry')
     solid_count = len(combined.Solids())
@@ -179,13 +204,16 @@ def build_cad(units, geometry, params, *, profile='fabrication', plain=False,
         raise ValueError(f'Fabrication model has {solid_count} disconnected solids; adjust neck/hole dimensions')
     section_name = ('plain' if plain else f'{n}-lobe' if n >= 3 else 'hex' if hex_section
                     else 'fabrication_lens' if profile == 'fabrication' and not scaled_flat else 'rectangular')
-    return combined, {'profile': profile, 'flat_section': section_name,
+    extra = {} if legacy_bores else {'cable_holes': dict(hole_report(geometry, params, bores, clearances),
+                                                         warnings=hole_warnings)}
+    return combined, {**extra, 'profile': profile, 'flat_section': section_name,
                       'thickness_profile': params.get('thickness_profile','linear') if n == 2 and not plain else None,
                       'hex_edge_ratio': params.get('hex_edge_ratio') if hex_section else None,
                       'thickness_scales_with_link': (profile == 'simulation' or scaled_flat) if n == 2 and not plain else None, 'solid_count': solid_count, 'valid': True, 'unique_link_solids_built': len(templates) if templates else len(units),
                       'elastic_core': core_report if profile == 'fabrication' else None,
                       'cable_hole_diameter_mm': hole,
-                      'cable_hole_route': 'straight between first and last simulation anchors, extended to end planes',
+                      'cable_hole_route': ('straight between first and last simulation anchors, extended to end planes'
+                                           if legacy_bores else 'see cable_holes'),
                       'cable_hole_axes_csv_frame': axes,
                       'flat_centre_thickness_mm': thickness if n == 2 and profile == 'fabrication' else None,
                       'flat_edge_ratio': (params['hex_edge_ratio'] if hex_section else 1. if scaled_flat else edge) if n == 2 and profile == 'fabrication' else None,
@@ -218,8 +246,12 @@ def process_cad(csv_file, params, *, outdir='cad', prefix='spirob', fuse=False,
     dest = Path(outdir); dest.mkdir(parents=True, exist_ok=True)
     step, stl, manifest = (dest/f'{prefix}{ext}' for ext in ('.step', '.stl', '_cad_report.json'))
     cq.exporters.export(shape, str(step))  # mm geometry and STEP's mm declaration agree
+    from spirob.cable_holes import bore_specs, cutter_for_bore
+    bores = bore_specs(geometry, params, cable_hole_diameter_mm) if profile == 'fabrication' else []
+    # Smallest diameter anywhere along any bore governs facet size and probes.
+    probe_d = min((min(b['base_diameter_mm'], b['tip_diameter_mm']) for b in bores), default=0.)
     # Resolve small bores accurately enough that STL facets do not close them.
-    mesh_tolerance_mm = min(stl_tolerance*1000, cable_hole_diameter_mm*.005) if cable_hole_diameter_mm else stl_tolerance*1000
+    mesh_tolerance_mm = min(stl_tolerance*1000, probe_d*.005) if probe_d else stl_tolerance*1000
     shape.exportStl(str(stl), tolerance=mesh_tolerance_mm, relative=False)
     import trimesh
     mesh = trimesh.load(str(stl), force='mesh')
@@ -237,18 +269,19 @@ def process_cad(csv_file, params, *, outdir='cad', prefix='spirob', fuse=False,
         raise ValueError('Fabrication STL round-trip validation failed')
     if profile == 'fabrication' and len(check_mesh.split(only_watertight=False)) != 1:
         raise ValueError('Fabrication STL contains detached components')
-    if cable_hole_diameter_mm:
+    if probe_d:
         import numpy as np
-        from spirob.fabrication_routes import cable_hole_axes
-        for axis in cable_hole_axes(geometry):
+        for axis in bores:
             a=np.array(axis['base_m'])*1000; b=np.array(axis['tip_m'])*1000
             a[2]-=geometry.units[0].local_frame_origin_m[2]*1000
             b[2]-=geometry.units[0].local_frame_origin_m[2]*1000
             d=(b-a)/np.linalg.norm(b-a)
             u=np.cross(d,[0,1,0]);u/=np.linalg.norm(u);v=np.cross(d,u)
-            origins=[a-d*cable_hole_diameter_mm*2]
+            # Rays parallel to the axis within 95% of the narrowest diameter stay
+            # inside a tapered bore along its whole length.
+            origins=[a-d*probe_d*2]
             for r in (.25,.475):
-                origins.extend(a-d*cable_hole_diameter_mm*2+cable_hole_diameter_mm*r*(u*np.cos(t)+v*np.sin(t)) for t in np.linspace(0,2*np.pi,16,endpoint=False))
+                origins.extend(a-d*probe_d*2+probe_d*r*(u*np.cos(t)+v*np.sin(t)) for t in np.linspace(0,2*np.pi,16,endpoint=False))
             hits,_,_=check_mesh.ray.intersects_location(np.array(origins),np.tile(d,(len(origins),1)))
             if len(hits): raise ValueError('STL contains material obstructing a sampled cable-bore probe')
         report['stl_bore_check']={'method':'33 axial rays per bore through centre and rings up to 95% diameter','passed':True}
@@ -270,17 +303,16 @@ def process_cad(csv_file, params, *, outdir='cad', prefix='spirob', fuse=False,
                    'notes':['Fabrication flexure and lens dimensions require mechanical calibration.',
                             'Cable holes are optional; zero diameter leaves undrilled geometry.',
                             'Single valid solid is a topology check, not a print/process qualification.']})
-    if cable_hole_diameter_mm:
-        from spirob.fabrication_routes import cable_hole_axes, cylinder_for_axis
+    if probe_d:
         residuals=[]
-        for axis in cable_hole_axes(geometry):
-            probe=cylinder_for_axis(axis, cable_hole_diameter_mm*.999,
-                                    geometry.units[0].local_frame_origin_m[2])
+        for axis in bores:
+            probe=cutter_for_bore(axis, geometry.units[0].local_frame_origin_m[2], scale=.999)
             residual=restored.intersect(probe).Volume()
             if residual > 1e-6:
                 raise ValueError('STEP round-trip has material inside a cable bore')
             residuals.append(residual)
-        report['bore_check']={'method':'full-length 99.9%-diameter cylinder intersection',
+        report['bore_check']={'method':'full-length 99.9%-diameter cylinder intersection' if all(b['mode']=='straight' and not b['teardrop'] for b in bores)
+                              else 'full-length 99.9%-scaled cutter (cone/teardrop) intersection',
                               'residual_volumes_mm3':residuals,'tolerance_mm3':1e-6}
     iges_path = None
     if iges:
@@ -301,15 +333,14 @@ def process_cad(csv_file, params, *, outdir='cad', prefix='spirob', fuse=False,
             raise ValueError('IGES round-trip changed the trimmed face count')
         if len(restored_iges.Solids()) != len(shape.Solids()):
             raise ValueError('IGES round-trip changed the solid count')
-        if cable_hole_diameter_mm:
-            for axis in cable_hole_axes(geometry):
-                probe=cylinder_for_axis(axis,cable_hole_diameter_mm*.999,
-                                        geometry.units[0].local_frame_origin_m[2])
+        if probe_d:
+            for axis in bores:
+                probe=cutter_for_bore(axis, geometry.units[0].local_frame_origin_m[2], scale=.999)
                 if restored_iges.intersect(probe).Volume() > 1e-6:
                     raise ValueError('IGES round-trip has material inside a cable bore')
         report['iges'] = {'units':'mm', 'representation':'trimmed BRep', 'round_trip_bounds_tolerance_mm':.01,
                           'round_trip_solid_count':len(restored_iges.Solids()),'round_trip_face_count':len(restored_iges.Faces()),
-                          'bore_probe_passed':True if cable_hole_diameter_mm else None}
+                          'bore_probe_passed':True if probe_d else None}
         report['files'][iges_path.name] = hashlib.sha256(iges_path.read_bytes()).hexdigest()
     manifest.write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')
     print(f'CAD: {step}, {stl}; {len(units)} elements, {report["solid_count"]} solid(s), millimetres')
