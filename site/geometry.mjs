@@ -1,5 +1,5 @@
 import {resolveGains} from "./gains.mjs";
-import {boreAxes, boreEllipse} from "./holes.mjs";
+import {boreSpecs, boreOutline, boreAt, applyHoleSites} from "./holes.mjs";
 // Browser geometry in SI. Equations and discrete profiles are tested against
 // spirob.geometry; CAD-only surface previews are sampled, not export meshes.
 const pi = Math.PI;
@@ -184,7 +184,7 @@ export function derive(p) {
   });
   const gainLaw = resolveGains(p, units.length);
   const gains = gainLaw.gains;
-  return {
+  const g = {
     gainLaw,
     a,
     b,
@@ -210,6 +210,9 @@ export function derive(p) {
     partial,
     gains,
   };
+  // Tapered holes move the simulation cable sites onto the hole (Python parity).
+  applyHoleSites(g, p);
+  return g;
 }
 export function radiusAt(unit, z) {
   const q = unit.quad,
@@ -267,6 +270,7 @@ export function section(p, g, u, fraction = 0.5, samples = 128) {
     neck: coreWidthAt(p, g, z)*1000,
     corePoints: coreSection(p,g,u,fraction),
     hole: p.build?.cable_hole_diameter_mm ?? 0,
+    holeLabel: "",
   };
   for (const [a, b] of u.cable) {
     const t = (z - a[2]) / (b[2] - a[2] || 1);
@@ -275,9 +279,15 @@ export function section(p, g, u, fraction = 0.5, samples = 128) {
       a[1] + clamp(t, 0, 1) * (b[1] - a[1]),
     ]);
   }
-  if (result.hole > 0) {
-    result.holeOutlines = boreAxes(g).map(axis=>boreEllipse(axis,result.hole/2000,
+  const bores = boreSpecs(g, p);
+  if (bores.length) {
+    result.holeOutlines = bores.map(spec=>boreOutline(spec,
       [[0,0,z],[1,0,z],[0,1,z]]).map(v=>v.slice(0,2)));
+    const d = boreAt(bores[0], z).diameter*1000, kind = bores[0].teardrop ? "teardrop " : "";
+    result.hole = d;
+    result.holeLabel = bores[0].mode === "tapered"
+      ? `Tapered ${kind}hole Ø ${d.toFixed(2)} mm here (tip ${bores[0].tip_diameter_mm} → base ${bores[0].base_diameter_mm} mm)`
+      : `Straight ${kind}bore Ø ${d.toFixed(2)} mm`;
   }
   if (n === 2 && !p.build?.plain) {
     const e = p.flat_section === "hex" ? (p.hex_edge_ratio ?? 0.75) : 1,

@@ -76,6 +76,16 @@ def main(argv=None):
     p.add_argument('--neck-width-mm',type=float, help='Legacy base core width/diameter in mm; now tapers toward the tip')
     p.add_argument('--elastic-core-percent',type=float, help='Fabrication core X width (2 cables) or diameter (n cables), percent of local reference width; default 5')
     p.add_argument('--cable-hole-diameter-mm',type=float, help='Fabrication channel diameter in mm; default 0 leaves the CAD undrilled')
+    holes = p.add_argument_group('tapered cable holes (OpenSpiRobs-style; JSON build.* keys of the same names)')
+    holes.add_argument('--cable-hole-mode',choices=['straight','tapered'], help='straight: constant --cable-hole-diameter-mm bore (used when unset); tapered: the four-knob hole below')
+    holes.add_argument('--tip-hole-diameter-mm',type=float, help='Tapered hole diameter at the tip, mm; 1.4 when unset')
+    holes.add_argument('--base-hole-diameter-mm',type=float, help='Tapered hole diameter at the base, mm; 3.0 when unset')
+    holes.add_argument('--tip-hole-position-pct',type=float, help='Hole centre at the tip, %% of the tip link half-width from the centreline; 50 when unset')
+    holes.add_argument('--base-hole-position-pct',type=float, help='Hole centre at the base, %% of the base link half-width from the centreline; 90 when unset')
+    holes.add_argument('--teardrop-holes',action=argparse.BooleanOptionalAction,default=None, help='Teardrop hole section (45-degree apex) that prints without support')
+    holes.add_argument('--teardrop-up',choices=['thickness','width'], help='Print-up direction the teardrop apex points to: thickness (+Y, printed flat; used when unset) or width (+X, printed on its side)')
+    holes.add_argument('--cable-sites',choices=['auto','inward_shift','hole_axis','hole_spine_wall'], help='MJCF cable sites; auto = hole centreline for tapered holes, otherwise inward shift')
+    holes.add_argument('--cable-diameter-mm',type=float, help='Cable diameter for hole_spine_wall sites, mm; 0.44 when unset')
     a=p.parse_args(argv)
     if a.neck_width_mm is not None and a.elastic_core_percent is not None:
         p.error("Choose --elastic-core-percent or --neck-width-mm, not both")
@@ -86,7 +96,11 @@ def main(argv=None):
     defaults = dict(mesh_layout='shared', collision_mode=None, collision_corner_radius_ratio=.04,
                     collision_margin_m=None, arena_memory_mib=None, align_geom_frames=False, plain=False,
                     cad=False, iges=False, fuse_cad=False, cad_profile='fabrication',
-                    flat_thickness_m=None, flat_edge_ratio=None, elastic_core_percent=5., cable_hole_diameter_mm=0.)
+                    flat_thickness_m=None, flat_edge_ratio=None, elastic_core_percent=5., cable_hole_diameter_mm=0.,
+                    # Tapered-hole keys: None keeps them out of build_params.json unless set.
+                    cable_hole_mode=None, tip_hole_diameter_mm=None, base_hole_diameter_mm=None,
+                    tip_hole_position_pct=None, base_hole_position_pct=None, teardrop_holes=None,
+                    teardrop_up=None, cable_sites=None, cable_diameter_mm=None)
     for key, fallback in defaults.items():
         if getattr(a, key) is None: setattr(a, key, settings.get(key, fallback))
     if a.nlobe: a.plain = False
@@ -113,6 +127,13 @@ def main(argv=None):
     from spirob.geometry import from_params
     validate_params(params)
     geometry = from_params(params)
+    from spirob.cable_holes import hole_settings
+    try:
+        holes_used = hole_settings(params)
+    except ValueError as error:
+        p.error(str(error))
+    if holes_used['cable_hole_mode'] == 'tapered' and a.cad and a.cad_profile == 'simulation':
+        p.error('Tapered cable holes require the fabrication CAD profile')
     from spirob.core import resolve_core_percent, core_dimensions
     if a.neck_width_mm is not None:
         a.elastic_core_percent = resolve_core_percent(geometry, neck_width_mm=a.neck_width_mm)

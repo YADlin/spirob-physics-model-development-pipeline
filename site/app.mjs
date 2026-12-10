@@ -1,4 +1,4 @@
-import { boreAxes, boreEllipse } from "./holes.mjs";
+import { boreSpecs, boreOutline, holeWalls } from "./holes.mjs";
 import { designReport } from "./report.mjs";
 import { derive, section, clearance, radiusAt, coreWidthAt, coreSection } from "./geometry.mjs";
 const $ = (id) => document.getElementById(id),
@@ -78,6 +78,7 @@ function clean(p) {
   return p;
 }
 function available(f) {
+  if (f["x-holes"] && f["x-holes"] !== (params.build?.cable_hole_mode ?? "straight")) return false;
   return f["x-cables"] === "two"
     ? params.n_cables === 2
     : f["x-cables"] === "hex"
@@ -177,6 +178,7 @@ function form() {
           }
           form();
         }
+        if (key === "build.cable_hole_mode") form();
         if (key === "flat_section") {
           if (v !== "hex") delete params.hex_edge_ratio;
           else params.hex_edge_ratio ??= 0.75;
@@ -366,8 +368,20 @@ function configurationChecks() {
     throw Error(
       "Legacy compound requires two cables, rectangular section and stepped thickness. Use convex for the current shapes.",
     );
-  if (b.cad && b.cad_profile === "simulation" && b.cable_hole_diameter_mm > 0)
+  if (b.cad && b.cad_profile === "simulation" && (b.cable_hole_diameter_mm > 0 || b.cable_hole_mode === "tapered"))
     throw Error("Cable channels require the fabrication CAD profile.");
+}
+let holeMessage = "";
+function holeNotice() {
+  // Holes placed by percentage can break out of the outer wall; the CAD export
+  // warns too. Leave unrelated notices alone.
+  const w = holeWalls(geom, params);
+  const msg = w && w.wall < 0
+    ? `Cable hole breaks through the outer wall by ${fmt(mm(-w.wall), 3)} mm near link ${String(w.link).padStart(3, "0")}. The CAD export will warn; lower the base hole position or diameter to keep a wall.`
+    : "";
+  if (msg) notice(msg);
+  else if (holeMessage && $("notice").textContent === holeMessage) notice("");
+  holeMessage = msg;
 }
 function notice(msg) {
   $("notice").hidden = !msg;
@@ -485,8 +499,8 @@ function drawProfiles() {
       "dim-text","middle");
   }
 
-  if ($("holes").checked && params.build?.cable_hole_diameter_mm > 0) {
-    for(const axis of boreAxes(g)) for(const [component,centre] of [[0,front],[1,side]])
+  if ($("holes").checked) {
+    for(const axis of boreSpecs(g,params)) for(const [component,centre] of [[0,front],[1,side]])
       svg+=`<line x1="${x(axis.base[2])}" y1="${centre-axis.base[component]*sY}" x2="${x(axis.tip[2])}" y2="${centre-axis.tip[component]*sY}" stroke="#9d5429" stroke-width="1.5" stroke-dasharray="6 3"/>`;
   }
   const sectionZ =
@@ -619,7 +633,7 @@ function drawSection() {
         ? `Tedge / Tcentre = ${fmt(params.hex_edge_ratio ?? 0.75)}`
         : `Y span = ${fmt(mm(high - low))} mm`,
     );
-    if (s.hole) svg += txt(19, 350, `Straight bore Ø ${fmt(s.hole)} mm`, "dim-text");
+    if (s.hole) svg += txt(19, 350, s.holeLabel || `Straight bore Ø ${fmt(s.hole)} mm`, "dim-text");
     if (s.notchR)
       svg += txt(
         419,
@@ -642,7 +656,7 @@ function drawSection() {
   $("section-location").textContent =
     `${u.name} · ${$("station").value}% along link · Z = ${fmt(mm(s.z - geom.origin))} mm`;
   $("section-note").textContent =
-    `Cable inward shift: ${fmt(mm(params.tendon_inward_shift))} mm. ${s.hole ? "Sampled XY wall clearance around hole" : "Sampled XY cable-centre clearance"}: ${fmt(mm(gap), 3)} mm${gap < 0 ? " — route/channel lies outside this section" : ""}. Brown openings/axes are straight fabrication bores; blue points/lines are simulation routing sites. This is not a full 3D clearance check.`;
+    `${geom.holeSites ? `Cable sites: ${geom.holeSites.replaceAll("_", " ")}` : `Cable inward shift: ${fmt(mm(params.tendon_inward_shift))} mm`}. ${s.hole ? "Sampled XY wall clearance around hole" : "Sampled XY cable-centre clearance"}: ${fmt(mm(gap), 3)} mm${gap < 0 ? " — route/channel lies outside this section" : ""}. Brown openings/axes are fabrication holes (straight or tapered); blue points/lines are simulation routing sites${params.build?.cable_hole_mode === "tapered" && (params.build?.cable_sites ?? "auto") !== "inward_shift" ? ", here placed on the hole" : ""}. This is not a full 3D clearance check.`;
 }
 function drawPolar() {
   const g = geom,
@@ -805,10 +819,10 @@ function make3D() {
       faces.push({pts:[...rings[0]].reverse(),core:true},{pts:rings[1],core:true});
     }
   }
-  if ($("holes").checked && params.build?.cable_hole_diameter_mm > 0) {
-    const axes=boreAxes(g).map(a=>({base:[a.base[0],a.base[1],a.base[2]-g.origin-g.length/2],
+  if ($("holes").checked) {
+    const axes=boreSpecs(g,params).map(a=>({...a,base:[a.base[0],a.base[1],a.base[2]-g.origin-g.length/2],
                                    tip:[a.tip[0],a.tip[1],a.tip[2]-g.origin-g.length/2]}));
-    for(const face of faces)face.bores=axes.map(a=>boreEllipse(a,params.build.cable_hole_diameter_mm/2000,face.pts)).filter(ring=>ring.length && [0,1,2].every(j=>
+    for(const face of faces)face.bores=axes.map(a=>boreOutline(a,face.pts)).filter(ring=>ring.length && [0,1,2].every(j=>
       Math.min(...ring.map(p=>p[j]))<=Math.max(...face.pts.map(p=>p[j]))+1e-10 &&
       Math.max(...ring.map(p=>p[j]))>=Math.min(...face.pts.map(p=>p[j]))-1e-10));
   }
@@ -946,6 +960,7 @@ function render(rebuild3 = true) {
     geom = derive(params);
     valid = true;
     $("errors").hidden = true;
+    holeNotice();
     const n = geom.units.length;
     $("link").max = n;
     if (+$("link").value > n) $("link").value = n;
