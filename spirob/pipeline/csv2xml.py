@@ -55,6 +55,8 @@ class MJCFConfig:
 
     # Post-generation overrides (populated from params.json "post_gen" block)
     post_gen: dict = None
+    # {cable: [(s1_xyz, s2_xyz), ...]} in the CSV frame, base->tip; None keeps inward shift.
+    cable_site_override: dict = None
 
     def __post_init__(self):
         if self.post_gen is None:
@@ -277,7 +279,20 @@ def write_mjcf_from_sites_csv(
             # store
             sites_local[c] = {"s1": s1_local, "s2": s2_local}
         # --- END: tendon radius corrected placement ---
-        frames.append(dict(p0=p0, p1=p1, R=R, quat=q, L=L, sites_local=sites_local))
+        # Cable sites written to the MJCF. Hole-based routing replaces only these;
+        # capsule colliders keep the inward-shift radii above.
+        sites_xml = sites_local
+        override = config.cable_site_override
+        if override is not None:
+            k = len(frames)
+            sites_xml = {}
+            for c, ss in e["sites"].items():
+                s1w, s2w = (np.asarray(v, float) for v in override[c][k])
+                if abs(s1w[2] - ss["s1"][2]) > 1e-9 or abs(s2w[2] - ss["s2"][2]) > 1e-9:
+                    raise ValueError(f'Hole site for cable {c}, link {k+1} does not match the CSV attachment')
+                sites_xml[c] = {"s1": _world_to_local(R, p0, s1w).astype(float),
+                                "s2": _world_to_local(R, p0, s2w).astype(float)}
+        frames.append(dict(p0=p0, p1=p1, R=R, quat=q, L=L, sites_local=sites_local, sites_xml=sites_xml))
     # relative poses for nesting
     rel = []
     for i in range(len(frames)):
@@ -420,8 +435,8 @@ def write_mjcf_from_sites_csv(
 
         # sites
         sites = []
-        for c in range(len(fr["sites_local"])):
-            s1loc = fr["sites_local"][c]["s1"]; s2loc = fr["sites_local"][c]["s2"]
+        for c in range(len(fr["sites_xml"])):
+            s1loc = fr["sites_xml"][c]["s1"]; s2loc = fr["sites_xml"][c]["s2"]
             sites.append(f'<site name="c{c}_{i+1:0{digits}d}_s1" pos="{s1loc[0]} {s1loc[1]} {s1loc[2]}"/>')
             sites.append(f'<site name="c{c}_{i+1:0{digits}d}_s2" pos="{s2loc[0]} {s2loc[1]} {s2loc[2]}"/>')
 
@@ -577,6 +592,8 @@ if __name__ == "__main__":
             config.flat_thickness_ratio = resolve_flat_thickness_ratio(raw)
         from spirob.geometry import from_params
         geometry = from_params(raw)
+        from spirob.cable_holes import hole_site_points
+        config.cable_site_override = hole_site_points(geometry, raw)
 
     if (args.hex_section or args.hex_edge_ratio is not None or args.base_thickness_mm is not None or args.thickness_profile is not None) and not args.params:
         parser.error('Section/thickness overrides require --params and matching regenerated meshes')
